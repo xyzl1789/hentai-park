@@ -66,6 +66,10 @@ pub enum SourceFailure {
     Configuration,
     #[error("confirmation_required")]
     ConfirmationRequired,
+    #[error("timeout")]
+    Timeout,
+    #[error("parse")]
+    Parse,
 }
 type Result<T> = std::result::Result<T, SourceFailure>;
 

@@ -52,15 +52,16 @@ impl ProgressStore {
         request: Arc<Request>,
     ) -> Result<Vec<RestoredSource>, StorageError> {
         use park_storage::recovery;
+        request.check()?;
+        let src = fs::File::open(file).map_err(|_| StorageError::IoFailure)?;
+        let decoded = backup::DecodedBackup::read(src, || request.cancelled.is_cancelled())?;
         let _gate = recovery::gate(&self.root, true)?;
         let mut db = self.lock()?;
         let bridge = crate::recovery::Browser(browser.as_ref());
         recovery::recover(&self.root, &db, Some(&bridge))?;
         park_storage::plugins::recover(&self.root, Some(&bridge))?;
         request.check()?;
-        let src =
-            std::io::BufReader::new(fs::File::open(file).map_err(|_| StorageError::IoFailure)?);
-        let mut plan = backup::Import::read(&self.root, src, |source, digest| {
+        let mut plan = decoded.portable(&self.root, |source, digest| {
             let call = park_runtime::Invocation::child(
                 std::time::Duration::from_secs(10),
                 &request.cancelled,
@@ -80,13 +81,15 @@ impl ProgressStore {
         registry: String,
         request: Arc<Request>,
     ) -> Result<(), StorageError> {
+        request.check()?;
+        let input = fs::File::open(file).map_err(|_| StorageError::IoFailure)?;
+        let decoded = backup::DecodedBackup::read(input, || request.cancelled.is_cancelled())?;
         let _gate = park_storage::recovery::gate(&self.root, true)?;
         let mut db = self.lock()?;
         park_storage::recovery::recover(&self.root, &db, None)?;
         request.check()?;
-        let input = fs::File::open(file).map_err(|_| StorageError::IoFailure)?;
         let installed = serde_json::from_str(&registry).map_err(|_| StorageError::InvalidBackup)?;
-        let plan = backup::import_desktop(&self.root, std::io::BufReader::new(input), &installed)?;
+        let plan = decoded.desktop(&self.root, &installed)?;
         self.apply_backup(&mut db, plan, None, &request)
     }
     pub fn create_desktop_backup(

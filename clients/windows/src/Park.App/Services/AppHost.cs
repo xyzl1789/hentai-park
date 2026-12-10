@@ -146,7 +146,8 @@ public sealed class AppHost
         var pages = await Sources.FetchChapterPagesAsync(task.Work.Source, task.Work.Id, task.ChapterId, ct);
         if (pages.Count == 0) throw new InvalidDataException();
         string PagePath(ChapterPage page) => Path.Combine(task.DirectoryPath, $"{page.Index:D4}.img");
-        var missing = pages.Where(page => !File.Exists(PagePath(page))).ToArray();
+        // 旧版断点文件没有变换标记；仅在下载路径重新按声明生成，不猜测已有离线图像的顺序。
+        var missing = pages.Where(page => ImagePipeline.NeedsComicPageTransform(page) || !File.Exists(PagePath(page))).ToArray();
         task.TotalUnits = pages.Count;
         task.CompletedUnits = pages.Count - missing.Length;
         Downloads.NotifyProgress();
@@ -163,8 +164,7 @@ public sealed class AppHost
             await sem.WaitAsync(linkedCts.Token);
             try
             {
-                if (string.IsNullOrWhiteSpace(page.Url)) throw new InvalidDataException();
-                var bytes = await Images.FetchImageBytesAsync(src, page.Url, page.Headers, linkedCts.Token);
+                var bytes = await Images.FetchComicPageAsync(src, page, linkedCts.Token);
                 await AppPaths.WriteFileAtomicAsync(PagePath(page), bytes, linkedCts.Token);
                 task.MarkUnitCompleted();
                 Downloads.NotifyProgress();

@@ -1,3 +1,4 @@
+mod segment_journal;
 use crate::{
     hls::{self, HlsClient, Kind},
     Error, VideoSource,
@@ -419,14 +420,15 @@ async fn track(
         .ok()
         .and_then(|f| serde_json::from_reader(f.take(16 * 1024 * 1024)).ok())
         .unwrap_or(Value::Null);
-    let mut hashes = if previous["signature"] == signature {
-        previous["segments"]
-            .as_object()
-            .cloned()
-            .unwrap_or_default()
-    } else {
-        Default::default()
-    };
+    let old_hashes = (previous["signature"] == signature)
+        .then(|| previous["segments"].as_object())
+        .flatten();
+    // 每个定长槽位只属于当前播放列表签名，恢复时仍校验分片文件的 SHA-256。
+    let records = file(&pieces, "segment-digests")?;
+    if !segment_journal::matches(&records, &signature).map_err(|_| Error::Storage)? {
+        atomic(&pieces, "segment-digests", signature.as_bytes())?;
+    }
+    let mut journal = io(segment_journal::Journal::open(&records))?;
     let mut local = format!(
         "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:0\n",
         list.segments
@@ -456,7 +458,11 @@ async fn track(
         };
         let name = format!("{i}.{ext}");
         let path = file(&pieces, &name)?;
-        let existing = if let Some(expected) = hashes.get(&i.to_string()).and_then(Value::as_str) {
+        let receipt = io(journal.get(i))?;
+        let expected = receipt.as_deref().or_else(|| {
+            old_hashes.and_then(|map| map.get(&i.to_string())).and_then(Value::as_str)
+        });
+        let existing = if let Some(expected) = expected {
             fs::metadata(&path)
                 .ok()
                 .filter(|m| m.len() > 0 && m.len() <= hls::SEGMENT_LIMIT as u64)
@@ -470,17 +476,7 @@ async fn track(
             None => {
                 let bytes = client.segment(url, seg, false, cancel).await?;
                 atomic(&pieces, &name, &bytes)?;
-                hashes.insert(
-                    i.to_string(),
-                    json!(format!("{:x}", Sha256::digest(&bytes))),
-                );
-                atomic(
-                    &pieces,
-                    "state.json",
-                    json!({"signature":signature,"segments":hashes})
-                        .to_string()
-                        .as_bytes(),
-                )?;
+                io(journal.record(i, &format!("{:x}", Sha256::digest(&bytes))))?;
                 bytes
             }
         };

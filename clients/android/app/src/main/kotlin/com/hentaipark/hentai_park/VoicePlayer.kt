@@ -127,7 +127,7 @@ internal fun VoicePlayer(store:ProgressStore,prefs:ReaderPreferences,source:Stri
                     requireNotNull(route).localUrl()
                 }
             }
-            val p=ExoPlayer.Builder(context).build()
+            val p=createParkPlayer(context)
             engine=p;player=p
             p.setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(),true)
             p.addListener(object:Player.Listener{

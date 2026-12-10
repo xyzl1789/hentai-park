@@ -96,7 +96,9 @@ internal suspend fun translate(context: Context, proxy: String, original: String
                     val content = segment.trim()
                     if (content.isEmpty()) append(segment) else {
                         append(segment.takeWhile(Char::isWhitespace))
-                        append(service.translateText(content, target, request))
+                        val value = try { service.translateText(content, target, request) }
+                        catch (e: Exception) { RuntimeJournal.sourceFailure(RuntimeJournal.Event.Translation,e); throw e }
+                        append(value)
                         append(segment.takeLastWhile(Char::isWhitespace))
                     }
                     start = end

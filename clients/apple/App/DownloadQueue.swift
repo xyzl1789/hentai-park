@@ -736,9 +736,9 @@ import UniformTypeIdentifiers
               defer { saving = false }
               do {
                 try await session.setDownloadLimit(limit, to: value)
+                changed()
                 values = try await session.downloadLimits()
                 failed = false
-                changed()
               } catch { failed = true }
             }
           })) {

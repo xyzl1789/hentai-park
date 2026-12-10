@@ -53,17 +53,19 @@ internal class SiteDisplayOrder {
         val slots = Semaphore(12)
         val records = sites.map { site -> async {
             val id = site.getString("key")
-            val args = site.entryArguments()
-            val value = if (args == null) Result(1) else slots.withPermit {
+            val value = slots.withPermit {
                 withTimeoutOrNull(8_000) {
                     val start = SystemClock.elapsedRealtime()
                     try {
+                        val args = site.entryArguments() ?: return@withTimeoutOrNull Result(1)
                         sourceCall(context, proxy) { s,r ->
                             val response = s.browse(id, BrowseMethod.FEED, args, r)
                             try {
                                 if (response.confirmation != null) Result(1)
                                 else {
-                                    JSONObject(requireNotNull(response.content)).getJSONArray("items")
+                                    val document = JSONObject(requireNotNull(response.content))
+                                    if (document.optJSONArray("items") == null && document.optJSONArray("sections") == null)
+                                        throw org.json.JSONException("invalid feed")
                                     Result(0, SystemClock.elapsedRealtime() - start)
                                 }
                             } finally { response.confirmation?.close() }
@@ -74,8 +76,8 @@ internal class SiteDisplayOrder {
                     catch (_: SourceFailure.Cancelled) { Result(1) }
                     catch (_: SourceFailure.ConfirmationRequired) { Result(1) }
                     catch (_: SourceFailure.Unsupported) { Result(1) }
-                    catch (_: Exception) { Result(2) }
-                } ?: Result(2)
+                    catch (error: Exception) { RuntimeJournal.sourceFailure(RuntimeJournal.Event.SourceProbe, error); Result(2) }
+                } ?: Result(2).also { RuntimeJournal.record(RuntimeJournal.Event.SourceProbe, RuntimeJournal.Code.TIMEOUT) }
             }
             done++
             id to value

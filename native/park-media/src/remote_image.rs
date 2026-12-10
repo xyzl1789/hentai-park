@@ -136,7 +136,7 @@ impl RemoteImages {
         entry: crate::image_disk::ImageCacheEntry,
     ) -> Result<ImageTicket, Error> {
         let url = Url::parse(address).map_err(|_| Error::Unavailable)?;
-        if !park_net::public_https(&url) {
+        if !park_net::public_image_https(&url) {
             return Err(Error::Unavailable);
         }
         let host = url.host_str().ok_or(Error::Unavailable)?.to_owned();
@@ -226,7 +226,7 @@ impl RemoteImages {
                     }
                 }
                 for url in resolved.urls {
-                    if !park_net::public_https(&url) {
+                    if !park_net::public_image_https(&url) {
                         last=Error::Unavailable;
                         continue;
                     }

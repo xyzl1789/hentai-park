@@ -13,8 +13,16 @@ use tokio_util::sync::CancellationToken;
 use url::{Position, Url};
 
 pub fn public_https(url: &Url) -> bool {
+    url.port_or_known_default() == Some(443) && public_https_host(url)
+}
+
+/// 仅匿名外部图片可使用非特权 HTTPS 端口；DNS 和重定向仍须逐跳验证。
+pub fn public_image_https(url: &Url) -> bool {
+    matches!(url.port_or_known_default(), Some(443 | 1024..=65535)) && public_https_host(url)
+}
+
+fn public_https_host(url: &Url) -> bool {
     url.scheme() == "https"
-        && url.port_or_known_default() == Some(443)
         && url.username().is_empty()
         && url.password().is_none()
         && url.fragment().is_none()
@@ -298,7 +306,12 @@ impl Transport {
         for _ in 0..8 {
             if let Some(scope) = read { scope.hop(&request, epoch)?; }
             let url = &request.url;
-            if matches!(session.purpose(),crate::Purpose::Media|crate::Purpose::ExternalImage) && !public_https(url) {
+            let target_allowed = match session.purpose() {
+                crate::Purpose::ExternalImage => public_image_https(url),
+                crate::Purpose::Media => public_https(url),
+                _ => true,
+            };
+            if !target_allowed {
                 return Err(Error::Blocked);
             }
             let declared = authorize(url, domains).is_ok();

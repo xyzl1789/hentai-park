@@ -22,8 +22,8 @@ const maxRows = 100000;
 const sensitive = /(?:password|passwd|secret|credential|authorization|cookie|token|api[_-]?key|private[_-]?key|appLockHash|session)/i;
 const transient = /^(?:mediaAuthorization|mediaToken|signedUrl|signature|hls|lease|leaseOwner|leaseGeneration|verificationHtml|contentBase64|packagePath|pluginPath|script|bodyBase64|__proto__|constructor|prototype)$/i;
 function invalid(field: string): never { throw Object.assign(new Error(`Invalid backup field: ${field}`), { statusCode: 400, code: 'BAD_REQUEST', causeCategory: 'validation', retryable: false }); }
-function object(value: unknown, field: string): Row {
-    if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length > 256)
+function object(value: unknown, field: string, keyLimit = 256): Row {
+    if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length > keyLimit)
         invalid(field);
     return value as Row;
 }
@@ -398,8 +398,8 @@ function mergeBackup(db: DatabaseSync, value: unknown, observe?: (name:string,be
             invalid('manifest.includes');
     }
     const prepared: Record<string, Row[]> = {};
-    const downloadLines = new Map(Object.entries(object(manifestValue.downloadLines === undefined ? {} : manifestValue.downloadLines, 'manifest.downloadLines')));
-    if (downloadLines.size > maxRows || (downloadLines.size && !selected.includes('downloads'))) invalid('manifest.downloadLines');
+    const downloadLines = new Map(Object.entries(object(manifestValue.downloadLines === undefined ? {} : manifestValue.downloadLines, 'manifest.downloadLines', maxRows)));
+    if (downloadLines.size && !selected.includes('downloads')) invalid('manifest.downloadLines');
     let total = 0;
     for (const name of selected) {
         const rows = backup[name];

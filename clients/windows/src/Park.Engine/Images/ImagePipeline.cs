@@ -23,6 +23,18 @@ public sealed class ImagePipeline
         _http = http;
     }
 
+    public static bool NeedsComicPageTransform(ChapterPage page) =>
+        page.Transform is { Type: "unscramble-strips", Segments: > 1 };
+
+    public async Task<byte[]> FetchComicPageAsync(SourceManifest? source, ChapterPage page, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(page.Url)) throw new InvalidDataException();
+        var bytes = await FetchImageBytesAsync(source, page.Url, page.Headers, ct).ConfigureAwait(false);
+        return NeedsComicPageTransform(page)
+            ? await ComicPageImage.PrepareAsync(bytes, page.Transform!.Segments, ct).ConfigureAwait(false)
+            : bytes;
+    }
+
     public async Task<byte[]> FetchImageBytesAsync(
         SourceManifest? source,
         string url,
@@ -174,29 +186,5 @@ public sealed class ImagePipeline
     /// Unscrambles BGRA8 pixel buffer vertically sliced into N reversed horizontal strips (e.g. JMComic unscramble-strips).
     /// </summary>
     public static byte[] UnscrambleBgraStrips(ReadOnlySpan<byte> sourcePixels, int width, int height, int segments)
-    {
-        if (segments <= 1 || height < segments) return sourcePixels.ToArray();
-        var stride = width * 4;
-        var output = new byte[sourcePixels.Length];
-        var remainder = height % segments;
-        var baseStripHeight = height / segments;
-        var dstY = 0;
-
-        for (var i = 0; i < segments; i++)
-        {
-            var srcIndex = segments - 1 - i;
-            var stripRows = baseStripHeight + (srcIndex == segments - 1 ? remainder : 0);
-            var srcY = height - ((i + 1) * baseStripHeight) - (srcIndex == segments - 1 ? remainder : (i > 0 ? remainder : 0));
-            // Exact reverse strip slice calculation
-            var computedSrcY = 0;
-            for (var k = 0; k < srcIndex; k++)
-                computedSrcY += baseStripHeight;
-
-            srcY = computedSrcY;
-            var byteCount = stripRows * stride;
-            sourcePixels.Slice(srcY * stride, byteCount).CopyTo(output.AsSpan(dstY * stride, byteCount));
-            dstY += stripRows;
-        }
-        return output;
-    }
+        => ComicPageImage.Reorder(sourcePixels, width, height, segments, CancellationToken.None);
 }

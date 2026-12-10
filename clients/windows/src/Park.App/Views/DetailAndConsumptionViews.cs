@@ -913,8 +913,7 @@ public static class WorkDetailAndReadersViews
                     return File.OpenRead(path).AsRandomAccessStream();
                 }, lifetime.Token);
             }
-            if (string.IsNullOrEmpty(page.Url)) throw new InvalidDataException();
-            var bytes = await AppHost.Instance.Images.FetchImageBytesAsync(srcManifest, page.Url, ct: lifetime.Token);
+            var bytes = await AppHost.Instance.Images.FetchComicPageAsync(srcManifest, page, lifetime.Token);
             return new MemoryStream(bytes, writable: false).AsRandomAccessStream();
         }
 

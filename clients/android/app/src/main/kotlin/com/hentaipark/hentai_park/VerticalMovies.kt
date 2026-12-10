@@ -183,7 +183,7 @@ private suspend fun prepareClip(context:Context,source:String,clip:MovieClip,pre
                     requireNotNull(route).localUrl()
                 }
             }
-            val p=ExoPlayer.Builder(context).build()
+            val p=createParkPlayer(context)
             player=p
             if(loop)p.repeatMode=Player.REPEAT_MODE_ONE
             slot.writer=writer

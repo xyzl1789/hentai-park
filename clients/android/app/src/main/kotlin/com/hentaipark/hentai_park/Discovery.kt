@@ -48,6 +48,7 @@ internal fun JSONObject.hasMetadataFor(domain: String): Boolean {
 }
 
 internal fun sourceMessage(e: Exception) = when (e) {
+    is SourceFailure.Timeout -> "请求超时"
     is SourceFailure.Network -> "网络连接失败"
     is SourceFailure.LoginRequired -> "这个站点需要登录后才能浏览"
     is ManualReadDismissed -> if (e.reviewed) "请核对原站操作结果" else "已取消"
@@ -348,14 +349,19 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
     var reload by remember { mutableIntStateOf(0) }
     LaunchedEffect(source,reload) {
         error=null
+        manifest=null
         var acquired:SourceImages?=null
+        var stage=RuntimeJournal.Event.SourceManifest
         try {
-            manifest=chart?.manifest ?: JSONObject(sourceCall(context,prefs.proxy){s,r->s.sourceManifest(source,r)})
+            val loaded=chart?.manifest ?: JSONObject(sourceCall(context,prefs.proxy){s,r->s.sourceManifest(source,r)})
+            loaded.getJSONObject("capabilities")
+            stage=RuntimeJournal.Event.SourceImages
             sourceCall(context,prefs.proxy){s,r->acquired=s.sourceImages(source,store,r)}
             images=acquired
+            manifest=loaded
             kotlinx.coroutines.awaitCancellation()
         } catch(e:CancellationException){throw e}
-        catch(e:Exception){error=sourceMessage(e)}
+        catch(e:Exception){RuntimeJournal.sourceFailure(stage,e); error=sourceMessage(e)}
         finally { images=null; acquired?.close() }
     }
     error?.let { Failure(it,prefs::tr){reload++};return }
@@ -654,7 +660,10 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
                 }
             }
         } catch(e:CancellationException){throw e}
-        catch(e:Exception){problem=sourceMessage(e)}
+        catch(e:Exception){
+            RuntimeJournal.sourceFailure(if (searching) RuntimeJournal.Event.SourceSearch else RuntimeJournal.Event.SourceFeed,e)
+            problem=sourceMessage(e)
+        }
         finally {busy=false}
     }
     suspend fun moviePage(number:Int,token:String?,post:Boolean):JSONObject {

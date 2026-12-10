@@ -13,13 +13,14 @@ interface GameTask {
 
 const states = {running:'下载中', completed:'下载完成', missing:'本地文件已被删除', cancelled:'已取消', failed:'下载失败'};
 
-export function GameDownloadList() {
+export function GameDownloadList({active}: {active:boolean}) {
   const [items,setItems]=useState<GameTask[]>([]);
   const [revision,refresh]=useState(0);
   const [failure,setFailure]=useState('');
   const [sharing,setSharing]=useState<GameTask>();
   const [busy,setBusy]=useState('');
   useEffect(()=>{
+    if (!active) return;
     const controller=new AbortController();
     let timer: number | undefined;
     async function load() {
@@ -32,7 +33,13 @@ export function GameDownloadList() {
     }
     void load();
     return ()=>{controller.abort();window.clearTimeout(timer);};
-  },[revision]);
+  },[revision,active]);
+  useEffect(() => {
+    if (!active) return;
+    const visible = () => { if (!document.hidden) refresh(n=>n+1); };
+    document.addEventListener('visibilitychange',visible);
+    return () => document.removeEventListener('visibilitychange',visible);
+  },[active]);
   async function act(task:GameTask,remove:boolean) {
     if (busy) return;
     if (remove && !await confirmAction({title:t('移除任务（保留文件）'),description:task.title+' · '+task.filename,confirmLabel:t('移除')})) return;

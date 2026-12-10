@@ -19,7 +19,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.*
 import org.json.JSONArray
@@ -45,7 +44,7 @@ internal fun CaptureButton(source:String,work:String,title:String,prefs:ReaderPr
 internal fun LivePlayer(source:String,work:String,title:String,manifest:JSONObject,prefs:ReaderPreferences){
     val context=LocalContext.current.applicationContext
     val lifecycle=LocalLifecycleOwner.current.lifecycle
-    val player=remember{ExoPlayer.Builder(context).build()}
+    val player=remember{createParkPlayer(context)}
     var failed by remember{mutableStateOf(false)}
     var ready by remember{mutableStateOf(false)}
     var wanted by rememberSaveable{mutableStateOf(true)}

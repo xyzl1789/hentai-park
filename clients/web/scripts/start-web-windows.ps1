@@ -27,22 +27,33 @@ function Get-RandomAvailablePort {
     throw '无法找到可用的随机端口。'
 }
 
+function Test-ProjectDevProcess($process, [string]$scriptPath) {
+    if ($process.Name -ine 'node.exe' -or !$process.CreationDate) { return $false }
+    $commandLine = ([string]$process.CommandLine).Replace([char]47, [char]92)
+    $pattern = '^\s*(?:"[^"]+"|\S+)\s+--env-file-if-exists=\.env\s+"' + [regex]::Escape($scriptPath) + '"\s*$'
+    return $commandLine -match $pattern
+}
+
 function Resolve-ServicePort {
     $configuredPort = if ($env:PORT) { [int]$env:PORT } else { 8787 }
     $listeners = @(Get-ListeningProcess $configuredPort)
     if (!$listeners) { return $configuredPort }
 
-    $devProcesses = @($listeners | Where-Object {
-        $commandLine = [string]$_.CommandLine
-        $normalizedCommand = $commandLine.Replace([char]47, [char]92).ToLowerInvariant()
-        $isDevWeb = $normalizedCommand.Contains("scripts") -and $normalizedCommand.Contains("dev-web.mjs")
-        $isDevWeb
-    })
-    if ($devProcesses) {
+    $expectedDevScript = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'dev-web.mjs'))
+    $devProcesses = @($listeners | Where-Object { Test-ProjectDevProcess $_ $expectedDevScript })
+    if ($devProcesses -and $devProcesses.Count -eq $listeners.Count) {
         $ids = ($devProcesses | ForEach-Object ProcessId) -join ', '
         $answer = Read-Host ('检测到本项目 dev-web 服务（PID ' + $ids + '）正在占用 127.0.0.1:' + $configuredPort + '。是否先终止 dev-web 服务？[Y/N]')
         if ($answer.ToLowerInvariant() -in @('y', 'yes')) {
-            foreach ($process in $devProcesses) { Stop-Process -Id ([int]$process.ProcessId) -Force -ErrorAction Stop }
+            $current = @(Get-ListeningProcess $configuredPort)
+            if ($current.Count -ne $devProcesses.Count) { throw '端口占用进程已变化，未终止任何进程。请重新启动。' }
+            foreach ($process in $current) {
+                $original = $devProcesses | Where-Object { $_.ProcessId -eq $process.ProcessId }
+                if (!$original -or $process.CreationDate -ne $original.CreationDate -or !(Test-ProjectDevProcess $process $expectedDevScript)) {
+                    throw '端口占用进程已变化，未终止任何进程。请重新启动。'
+                }
+            }
+            foreach ($process in $current) { Stop-Process -Id ([int]$process.ProcessId) -Force -ErrorAction Stop }
             for ($attempt = 0; $attempt -lt 50 -and !(Test-PortAvailable $configuredPort); $attempt++) { Start-Sleep -Milliseconds 100 }
             if (Test-PortAvailable $configuredPort) { return $configuredPort }
             throw ('dev-web 服务已请求终止，但端口仍被占用：127.0.0.1:' + $configuredPort)

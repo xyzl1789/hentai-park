@@ -42,7 +42,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.datasource.FileDataSource
 import androidx.media3.datasource.ResolvingDataSource
-import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.CancellationException
@@ -254,7 +253,7 @@ internal fun ArticleBitmap(image: Bitmap, description: String, expanded: Boolean
 internal fun BundlePlayback(asset: BundleFile) {
     val context = LocalContext.current
     val player = remember(asset) {
-        ExoPlayer.Builder(context).build().apply {
+        createParkPlayer(context).apply {
             setMediaSource(offlineMediaSource(context,asset))
             prepare()
             playWhenReady = true

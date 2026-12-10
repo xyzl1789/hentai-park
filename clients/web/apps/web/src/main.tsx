@@ -1105,7 +1105,7 @@ function RouterSwitch({ location, navigate }: { location: string; navigate: (to:
       ) : null}
       {mountedRoots.downloads ? (
         <KeepAliveView active={isDownloadsRoot}>
-          <DownloadsPage navigate={navigate} />
+          <DownloadsPage active={isDownloadsRoot} navigate={navigate} />
         </KeepAliveView>
       ) : null}
       {mountedRoots.settings ? (

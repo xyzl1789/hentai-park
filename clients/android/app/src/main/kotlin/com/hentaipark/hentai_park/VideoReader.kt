@@ -29,7 +29,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import java.io.File
 import java.security.KeyStore
@@ -271,7 +270,7 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
     val writer = remember { PositionWriter(context, key, chapter.title, prefs.incognito || queue?.canSave?.invoke() == false) }
     val queueActions by rememberUpdatedState(queue)
     val selectChapter by rememberUpdatedState(select)
-    val player = remember { ExoPlayer.Builder(context).build().apply { setSeekParameters(SeekParameters.EXACT) } }
+    val player = remember { createParkPlayer(context).apply { setSeekParameters(SeekParameters.EXACT) } }
     var resume by remember { mutableLongStateOf(0L) }
     var positionLoaded by remember { mutableStateOf(false) }
     var wantedPlay by remember { mutableStateOf(true) }

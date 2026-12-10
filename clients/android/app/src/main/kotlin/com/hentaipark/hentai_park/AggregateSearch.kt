@@ -105,7 +105,10 @@ internal fun AggregateSearch(store:ProgressStore,prefs:ReaderPreferences,availab
             if(epoch!=revision)return
             active[key]=SiteResults(first=SearchFirstPage(keywords.toList(),doc,paging))
         }catch(e:CancellationException){throw e}
-        catch(e:Exception){if(epoch==revision)active[key]=old.copy(error=sourceMessage(e))}
+        catch(e:Exception){if(epoch==revision){
+            RuntimeJournal.sourceFailure(RuntimeJournal.Event.SourceSearch,e)
+            active[key]=old.copy(error=sourceMessage(e))
+        }}
     }
     // 切换检索词同时取消所有分页和首屏请求。状态只归属于提交时选中的站点。
     val searches=remember(revision){CoroutineScope(scope.coroutineContext+SupervisorJob(scope.coroutineContext[Job]))}

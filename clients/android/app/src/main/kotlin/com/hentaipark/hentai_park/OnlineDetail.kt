@@ -31,7 +31,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.*
 import org.json.JSONArray
@@ -163,7 +162,7 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
             state.related = DetailPageState()
             state.detail=json
         } catch(e:CancellationException){throw e}
-        catch(e:Exception){error=sourceMessage(e)}
+        catch(e:Exception){RuntimeJournal.sourceFailure(RuntimeJournal.Event.SourceDetail,e); error=sourceMessage(e)}
     }
     val phoneArticle = androidx.compose.ui.platform.LocalConfiguration.current.smallestScreenWidthDp < 600 &&
         !metadata && (detail?.optString("mediaKind")?.takeIf(String::isNotBlank)
@@ -687,7 +686,7 @@ private fun ArticleVideo(source:String,work:String,block:JSONObject,page:Int,pre
     val episode=block.optString("episodeId").ifBlank {block.optString("id").ifBlank {"media:$page"}}
     val context=LocalContext.current
     val lifecycle=LocalLifecycleOwner.current.lifecycle
-    val player=remember{ExoPlayer.Builder(context).build()}
+    val player=remember{createParkPlayer(context)}
     var failed by remember{mutableStateOf(false)}
     var retry by remember{mutableIntStateOf(0)}
     DisposableEffect(player,lifecycle){

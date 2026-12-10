@@ -179,15 +179,15 @@ function migrateLibraryRows(db: AppDatabase, from: { source: string; workId: str
         const progressAt = String(old.progress_updated_at ?? '') > String(target.progress_updated_at ?? '') ? old.progress_updated_at : target.progress_updated_at;
         db.db.prepare('UPDATE chapters SET read_state=?,page_progress=?,video_position=?,duration=?,text_offset=?,progress_updated_at=?,version=version+1 WHERE source=? AND work_id=? AND chapter_id=?').run(old.read_state === 'read' || target.read_state === 'read' ? 'read' : String(old.read_state ?? 'unread'), newPage === null ? oldPage : oldPage === null ? newPage : Math.max(newPage, oldPage), newPosition === null ? oldPosition : oldPosition === null ? newPosition : Math.max(newPosition, oldPosition), sqlValue(target.duration ?? old.duration ?? null), newOffset === null ? oldOffset : oldOffset === null ? newOffset : Math.max(newOffset, oldOffset), sqlValue(progressAt || null), to.source, to.workId, String(target.chapter_id));
     }
-    const oldHistory = db.db.prepare('SELECT * FROM history WHERE source=? AND work_id=?').all(from.source, from.workId) as Row[];
-    for (const history of oldHistory) {
-        const target = history.chapter_id === null || history.chapter_id === undefined ? undefined : matched.get(String(history.chapter_id));
-        if (history.chapter_id !== null && history.chapter_id !== undefined && !target) continue;
-        const chapterId = target ? String(target.chapter_id) : null, scopeKey = JSON.stringify([to.source, to.workId, chapterId]);
-        const current = db.db.prepare('SELECT updated_at FROM history WHERE scope_key=?').get(scopeKey) as Row | undefined;
-        if (!current || String(history.updated_at) > String(current.updated_at)) db.db.prepare('INSERT INTO history(source,work_id,chapter_id,chapter_title,page,page_count,position,updated_at,scope_key) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(scope_key) DO UPDATE SET chapter_title=excluded.chapter_title,page=excluded.page,page_count=excluded.page_count,position=excluded.position,updated_at=excluded.updated_at').run(to.source, to.workId, chapterId, sqlValue(history.chapter_title ?? null), sqlValue(history.page ?? null), sqlValue(history.page_count ?? null), sqlValue(history.position ?? null), String(history.updated_at), scopeKey);
-    }
     if (options.progress) {
+        const oldHistory = db.db.prepare('SELECT * FROM history WHERE source=? AND work_id=?').all(from.source, from.workId) as Row[];
+        for (const history of oldHistory) {
+            const target = history.chapter_id === null || history.chapter_id === undefined ? undefined : matched.get(String(history.chapter_id));
+            if (history.chapter_id !== null && history.chapter_id !== undefined && !target) continue;
+            const chapterId = target ? String(target.chapter_id) : null, scopeKey = JSON.stringify([to.source, to.workId, chapterId]);
+            const current = db.db.prepare('SELECT updated_at FROM history WHERE scope_key=?').get(scopeKey) as Row | undefined;
+            if (!current || String(history.updated_at) > String(current.updated_at)) db.db.prepare('INSERT INTO history(source,work_id,chapter_id,chapter_title,page,page_count,position,updated_at,scope_key) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(scope_key) DO UPDATE SET chapter_title=excluded.chapter_title,page=excluded.page,page_count=excluded.page_count,position=excluded.position,updated_at=excluded.updated_at').run(to.source, to.workId, chapterId, sqlValue(history.chapter_title ?? null), sqlValue(history.page ?? null), sqlValue(history.page_count ?? null), sqlValue(history.position ?? null), String(history.updated_at), scopeKey);
+        }
         for (const note of oldNotes) {
             const target = matched.get(String(note.chapter_id)); if (!target) continue;
             const exists = db.db.prepare('SELECT 1 FROM novel_notes WHERE source=? AND work_id=? AND chapter_id=? AND offset=? AND end_offset=? AND note=?').get(to.source, to.workId, String(target.chapter_id), sqlValue(note.offset), sqlValue(note.end_offset), sqlValue(note.note));

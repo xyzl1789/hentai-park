@@ -95,10 +95,20 @@ pub fn merge_library(
     library: &Value,
     cancelled: &impl Fn() -> bool,
 ) -> Result<bool> {
-    let mut sort: i64 = tx.query_row("SELECT count(*) FROM categories", [], |r| r.get(0))?;
-    for row in rows(library, "categories")? {
-        let name = required(row, "name")?;
-        int(row, "sort")?;
+    let mut sort: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(sort) + 1, 0) FROM categories",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut categories = rows(library, "categories")?
+        .iter()
+        .map(|row| Ok((int(row, "sort")?, required(row, "name")?)))
+        .collect::<Result<Vec<_>>>()?;
+    categories.sort_by_key(|(sort, _)| sort.unwrap_or(i64::MAX));
+    for (_, name) in categories {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
         sort += tx.execute(
             "INSERT INTO categories(name,sort) VALUES(?,?) ON CONFLICT(name) DO NOTHING",
             params![name, sort],

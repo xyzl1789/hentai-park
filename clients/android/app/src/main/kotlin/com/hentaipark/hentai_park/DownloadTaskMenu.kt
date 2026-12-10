@@ -18,7 +18,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
-import java.io.File
 import kotlin.math.roundToInt
 import kotlinx.coroutines.*
 import uniffi.park_ffi.*
@@ -147,8 +146,7 @@ internal fun DownloadTaskMenu(store: ProgressStore, row: LibraryWork, info: Down
                         scope.launch {
                             try {
                                 val uri=withContext(Dispatchers.IO) {
-                                    ExportFileProvider.grantVideo(context,store,ChapterKey(row.source,row.workId,chapter.id),
-                                        File(downloadDirectory(context,prefs.downloadDirectory)))
+                                    ExportFileProvider.grantVideo(context,store,ChapterKey(row.source,row.workId,chapter.id))
                                 }
                                 val share=Intent(Intent.ACTION_SEND).setType(context.contentResolver.getType(uri))
                                     .putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

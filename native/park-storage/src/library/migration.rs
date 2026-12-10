@@ -108,6 +108,7 @@ pub fn apply(db: &mut Connection, plan: Migration<'_>, now: i64) -> Result<bool>
         }
     }
     let mut unmatched = false;
+    let mut changed_progress = false;
     if progress && !game {
         let old = {
             let mut stmt = tx.prepare("SELECT chapter_id,title FROM chapters WHERE source=? AND work_id=? ORDER BY sort,chapter_id")?;
@@ -124,7 +125,7 @@ pub fn apply(db: &mut Connection, plan: Migration<'_>, now: i64) -> Result<bool>
             };
             let (target_chapter,title) = &fresh[j];
             let keys = params![from_source,from_id,source_chapter,to_source,to_id,target_chapter];
-            tx.execute("WITH merged AS (
+            let changed = tx.execute("WITH merged AS (
                 SELECT o.*, (coalesce(o.progress_updated_at,-1)>coalesce(n.progress_updated_at,-1)
                     OR (o.progress_updated_at IS NULL AND n.progress_updated_at IS NULL AND n.last_page=0 AND o.last_page>0)) AS take_page,
                     (coalesce(o.position_updated_at,-1)>coalesce(n.position_updated_at,-1)
@@ -139,7 +140,9 @@ pub fn apply(db: &mut Connection, plan: Migration<'_>, now: i64) -> Result<bool>
                     position=iif(m.take_position,m.position,d.position),duration=iif(m.take_position,m.duration,d.duration),
                     position_updated_at=iif(m.take_position,m.position_updated_at,d.position_updated_at),
                     read=iif(m.take_read,m.read,d.read),date_read=iif(m.take_read,m.date_read,d.date_read)
-                FROM merged m WHERE d.source=?4 AND d.work_id=?5 AND d.chapter_id=?6",keys)?;
+                FROM merged m WHERE d.source=?4 AND d.work_id=?5 AND d.chapter_id=?6
+                    AND (m.take_page OR m.take_position OR m.take_read)",keys)?;
+            changed_progress |= changed != 0;
             tx.execute("INSERT INTO history(source,work_id,time,chapter_id,chapter_title,page,page_count,position)
                 SELECT ?4,?5,time,?6,?7,page,page_count,position FROM history WHERE source=?1 AND work_id=?2 AND coalesce(chapter_id,'_')=?3
                 ON CONFLICT(source,work_id) DO UPDATE SET time=excluded.time,chapter_id=excluded.chapter_id,chapter_title=excluded.chapter_title,
@@ -149,6 +152,10 @@ pub fn apply(db: &mut Connection, plan: Migration<'_>, now: i64) -> Result<bool>
     }
     let removed = remove && !unmatched;
     if removed { tx.execute("UPDATE works SET favorite=0,favorited_at=NULL WHERE source=? AND id=?",params![from_source,from_id])?; }
+    if changed_progress {
+        // The migration can update several chapters in one transaction.
+        tx.execute("INSERT INTO park_progress_events(payload) VALUES('null')", [])?;
+    }
     tx.commit()?;
     Ok(removed)
 }

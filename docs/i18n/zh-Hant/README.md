@@ -107,11 +107,11 @@ https://github.com/user-attachments/assets/165f1524-9084-4437-bebb-fa9e23ebd316
 
 ## 題外話
 
-一開始是朋友開玩笑說，到處找資源實在太難了。我就做了個小玩具給朋友玩，沒想到大家會對這個專案這麼感興趣。
+本來只是朋友抱怨找資源太麻煩，想著寫個小玩具給他用，沒想到會有這麼多人感興趣。
 
-Android 版其實兩週左右就差不多完成了。後來想擴展到其他平台，結果 claude 封了我的帳號，gemini 三不五時就跳出驗證，gpt 說變笨就變笨。被這三家聯手夾擊，進度慢了不少。目前還是推薦先用 Android 手機版。
+Android 版其實兩週左右就寫得差不多了，原本打算接著適配其他平台，結果 Claude 封了我的帳號、Gemini 三不五時就跳出驗證、GPT 說變笨就變笨，更新節奏拖慢了不少。目前推薦優先使用 Android 版。
 
-我自己其實很少用這個軟體。大家遇到問題歡迎開 [issue](https://github.com/twobirdsfly/Hentai-Park/issues)，也歡迎提 [PR](https://github.com/twobirdsfly/Hentai-Park/pulls) 幫助改善專案。
+大家遇到問題歡迎開 [issue](https://github.com/twobirdsfly/Hentai-Park/issues)，也歡迎提 [PR](https://github.com/twobirdsfly/Hentai-Park/pulls) 幫助改善專案。
 
 ---
 

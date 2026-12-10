@@ -107,11 +107,11 @@ Use Issues and include the app version, site and steps to reproduce. Redact acco
 
 ## How this got started
 
-A friend joked about how hard it was to find stuff when it was all over the place. I made a little toy for them to play with. I didn’t expect so many other people to be interested.
+It started when a friend complained about how much trouble it was to find things. I thought I’d build them a little toy, and I didn’t expect so many people to take an interest.
 
-The Android app was mostly done in about two weeks. Then I wanted to bring it to other platforms. That’s when claude banned my account, gemini kept asking me to verify it was me, and gpt could get dumber at any moment. Between the three of them, progress slowed down quite a bit. For now, I’d still recommend the Android phone app.
+The Android app was mostly done in about two weeks. I planned to bring it to other platforms next, but Claude banned my account, Gemini kept asking me to verify my identity, and GPT could get dumber at any moment. That slowed updates down quite a bit. For now, I recommend starting with the Android app.
 
-I don’t use the app much myself. If you run into a problem, please open an [issue](https://github.com/twobirdsfly/Hentai-Park/issues). [PRs](https://github.com/twobirdsfly/Hentai-Park/pulls) to improve the project are welcome too.
+If you run into a problem, please open an [issue](https://github.com/twobirdsfly/Hentai-Park/issues). [PRs](https://github.com/twobirdsfly/Hentai-Park/pulls) to improve the project are welcome too.
 
 ---
 

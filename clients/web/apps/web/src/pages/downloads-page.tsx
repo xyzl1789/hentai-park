@@ -86,7 +86,7 @@ function DownloadLineOptions({ task, close, saved }: { task: DownloadTask; close
   </AdaptiveSheet>;
 }
 
-export function DownloadsPage({ navigate }: { navigate: (url: string) => void }) {
+export function DownloadsPage({ navigate, active }: { navigate: (url: string) => void; active:boolean }) {
   const prefs = usePreferences();
   const grid = prefs.settings.downloadDisplay === 'grid';
   const version = useServerVersion();
@@ -277,7 +277,7 @@ export function DownloadsPage({ navigate }: { navigate: (url: string) => void })
           </span>
         ) : null}
       </PageHeader>
-      <GameDownloadList />
+      <GameDownloadList active={active} />
 
       <div className="action-row">
         <button className="chip" disabled={batchBusy || !items.some(task => eligible(task, 'pause'))}

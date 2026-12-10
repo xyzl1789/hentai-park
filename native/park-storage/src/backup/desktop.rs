@@ -226,7 +226,10 @@ pub fn save_desktop(
 
 /// Windows 文件属于本机宿主，导入规划与书库、酒馆、进度共享同一事务检查点。
 pub fn import_desktop(root: &Path, src: impl Read, installed: &Object) -> Result<Import> {
-    let mut doc = Import::decode(src)?;
+    super::DecodedBackup::read(src, || false)?.desktop(root, installed)
+}
+
+pub(super) fn plan_desktop(root: &Path, mut doc: Value, installed: &Object) -> Result<Import> {
     let top = doc.as_object_mut().ok_or(Error::Invalid)?;
     let settings = top.remove("settings");
     let sources = top.remove("sources");

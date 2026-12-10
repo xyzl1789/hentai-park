@@ -13,6 +13,35 @@ import java.util.UUID
 /** 只对明确选择打开的成品授予只读访问，外部调用者不能提供文件系统路径。 */
 class ExportFileProvider : ContentProvider() {
     companion object {
+        private const val GRANT_TTL = 24 * 60 * 60 * 1000L
+        private val bundleKey = Regex("[0-9a-f]{64}")
+
+        private fun exportCache(context: Context): File {
+            val cache = File(context.cacheDir.canonicalFile, "shared-hls")
+            check(cache == cache.canonicalFile)
+            return cache
+        }
+
+        @Synchronized
+        private fun purgeExpiredBundles(context: Context, now: Long) {
+            val cache = exportCache(context)
+            val grants = context.getSharedPreferences("export_grants", Context.MODE_PRIVATE).all
+            val active = grants.mapNotNull { (key, value) ->
+                if (key.endsWith(".until") && value is Long && value >= now)
+                    grants[key.removeSuffix(".until")] as? String
+                else null
+            }.toSet()
+            for (directory in cache.listFiles().orEmpty()) {
+                if (!bundleKey.matches(directory.name) || directory != directory.canonicalFile || !directory.isDirectory) continue
+                for (copy in directory.listFiles().orEmpty()) {
+                    if (copy == copy.canonicalFile && copy.isFile &&
+                        (copy.extension == "zip" || copy.extension == "part") &&
+                        copy.path !in active && copy.lastModified() <= now - GRANT_TTL) copy.delete()
+                }
+                directory.delete() // 只删除空目录，不递归清理。
+            }
+        }
+
         fun grant(context: Context, file: File): Uri {
             val name=file.canonicalFile
             val backup=name.parentFile==backupDirectory(context).canonicalFile && name.extension=="parkbak"
@@ -36,32 +65,48 @@ class ExportFileProvider : ContentProvider() {
             require(file.isFile && file.name==recorded.name && file.parentFile==recorded.parentFile?.canonicalFile)
             return grantValidated(context,file)
         }
-        internal fun grantVideo(context: Context, store: uniffi.park_ffi.ProgressStore, key: uniffi.park_ffi.ChapterKey, root: File): Uri {
+        @Synchronized
+        internal fun grantVideo(context: Context, store: uniffi.park_ffi.ProgressStore, key: uniffi.park_ffi.ChapterKey): Uri {
             val asset = store.videoFile(key)
             val video = File(asset.path)
             require(video == video.canonicalFile && video.isFile)
             if (!video.extension.equals("m3u8", ignoreCase = true)) return grantValidated(context, video)
             require(asset.resources.isNotEmpty())
-            val exports = File(root, "exports").canonicalFile
-            check(exports.isDirectory || exports.mkdirs())
-            val workspace = java.nio.file.Files.createTempDirectory(exports.toPath(), "hls-export-").toFile()
+            val parent = requireNotNull(video.parentFile)
+            val files = listOf(video) + asset.resources.map(::File)
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            for (file in files) {
+                require(file == file.canonicalFile && file.isFile && file.path.startsWith(parent.path + File.separator))
+                // 文件发生变化后使用新的导出缓存键。
+                for (field in listOf(file.path, file.length().toString(), file.lastModified().toString())) {
+                    digest.update(field.toByteArray(Charsets.UTF_8))
+                    digest.update(0.toByte())
+                }
+            }
+            val now = System.currentTimeMillis()
+            purgeExpiredBundles(context, now)
+            val exports = exportCache(context)
+            val workspace = File(exports, digest.digest().joinToString("") { "%02x".format(it) })
+            check(workspace == workspace.canonicalFile && (workspace.isDirectory || workspace.mkdirs()))
             val output = File(workspace, video.name + ".zip")
-            val partial = File(workspace, output.name + ".part")
+            check(output == output.canonicalFile)
+            if (output.isFile && output.length() > 0) {
+                check(output.setLastModified(now))
+                return grantValidated(context, output)
+            }
+            val partial = File.createTempFile("export-", ".part", workspace)
             try {
                 java.util.zip.ZipOutputStream(partial.outputStream().buffered()).use { zip ->
                     zip.setLevel(0)
-                    for (file in listOf(video) + asset.resources.map(::File)) {
-                        require(file == file.canonicalFile && file.toPath().startsWith(video.parentFile!!.toPath()))
-                        zip.putNextEntry(java.util.zip.ZipEntry(file.relativeTo(video.parentFile!!).invariantSeparatorsPath))
+                    for (file in files) {
+                        zip.putNextEntry(java.util.zip.ZipEntry(file.relativeTo(parent).invariantSeparatorsPath))
                         file.inputStream().use { it.copyTo(zip) }
                         zip.closeEntry()
                     }
                 }
                 check(partial.renameTo(output))
+                check(output.setLastModified(System.currentTimeMillis()))
                 return grantValidated(context, output)
-            } catch (error: Exception) {
-                output.delete()
-                throw error
             } finally {
                 partial.delete()
                 if (!output.exists()) workspace.delete()
@@ -93,7 +138,7 @@ class ExportFileProvider : ContentProvider() {
                 }
             }
             val label = displayName.substringAfterLast('/').substringAfterLast('\\').filterNot(Char::isISOControl).take(255).ifBlank { name.name }
-            check(edit.putString("$token.label", label).putString(token,name.path).putLong("$token.until",now+24*60*60*1000L).commit())
+            check(edit.putString("$token.label", label).putString(token,name.path).putLong("$token.until",now + GRANT_TTL).commit())
             return Uri.Builder().scheme("content").authority(context.packageName+".exports").appendPath(token).appendPath(name.name).build()
         }
     }

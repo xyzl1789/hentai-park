@@ -107,11 +107,11 @@ Usa Issues e indica versión, sitio y pasos. Oculta cuentas, cookies, tokens, co
 
 ## Cómo empezó todo
 
-Un amigo comentó en broma que era un lío tener que buscar las cosas en tantos sitios. Le hice un juguetito para que se entretuviera. No esperaba que le interesara a tanta gente.
+Todo empezó porque un amigo se quejaba de lo complicado que era encontrar lo que buscaba. Pensé en hacerle un juguetito y no esperaba que le interesara a tanta gente.
 
-La versión de Android quedó casi lista en unas dos semanas. Luego quise llevarla a otras plataformas, pero claude me bloqueó la cuenta, gemini me pedía verificar mi identidad cada dos por tres y gpt se volvía torpe de repente. Entre los tres, el ritmo bajó bastante. Por ahora sigo recomendando la versión para teléfonos Android.
+La versión de Android quedó casi lista en unas dos semanas. Mi plan era adaptarla después a otras plataformas, pero Claude me bloqueó la cuenta, Gemini me pedía verificar mi identidad cada dos por tres y GPT podía volverse torpe de un momento a otro. Eso ralentizó bastante las actualizaciones. Por ahora recomiendo empezar por la versión de Android.
 
-La verdad es que yo uso poco la aplicación. Si os encontráis algún fallo, podéis abrir un [issue](https://github.com/twobirdsfly/Hentai-Park/issues). También se agradecen los [PR](https://github.com/twobirdsfly/Hentai-Park/pulls) para mejorar el proyecto.
+Si os encontráis algún fallo, podéis abrir un [issue](https://github.com/twobirdsfly/Hentai-Park/issues). También se agradecen los [PR](https://github.com/twobirdsfly/Hentai-Park/pulls) para mejorar el proyecto.
 
 ---
 

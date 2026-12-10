@@ -16,6 +16,41 @@ use std::{
 };
 use url::Url;
 
+pub struct DecodedBackup(Value);
+
+impl DecodedBackup {
+    /// Archive decoding uses no library state. Open the recovery gate only for planning and apply.
+    pub fn read(stream: impl Read, cancelled: impl Fn() -> bool) -> Result<Self> {
+        use super::cancel_read::CancelRead;
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let compressed = CancelRead::new(stream, &cancelled);
+        let decoded = CancelRead::new(MultiGzDecoder::new(compressed), &cancelled);
+        let parsed = serde_json::from_reader(std::io::BufReader::new(decoded));
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let data: Value = parsed?;
+        if data["format"] != "parkbak" || data["version"].as_i64() != Some(1) {
+            return Err(Error::Invalid);
+        }
+        Ok(Self(data))
+    }
+
+    pub fn portable(
+        self,
+        root: &Path,
+        domains: impl FnMut(&str, &str) -> Result<Vec<String>>,
+    ) -> Result<Import> {
+        Import::portable(root, self.0, domains)
+    }
+
+    pub fn desktop(self, root: &Path, installed: &Object) -> Result<Import> {
+        super::desktop::plan_desktop(root, self.0, installed)
+    }
+}
+
 pub struct Import {
     pub files: BTreeMap<String, Value>,
     pub cookies: BTreeMap<String, Partition>,
@@ -110,22 +145,13 @@ impl Import {
     pub fn read(
         root: &Path,
         stream: impl Read,
-        mut domains: impl FnMut(&str, &str) -> Result<Vec<String>>,
+        domains: impl FnMut(&str, &str) -> Result<Vec<String>>,
     ) -> Result<Self> {
-        let data = Self::decode(stream)?;
-        Self::portable(root, data, &mut domains)
-    }
-    pub(super) fn decode(stream: impl Read) -> Result<Value> {
-        let data: Value =
-            serde_json::from_reader(std::io::BufReader::new(MultiGzDecoder::new(stream)))?;
-        if data["format"] != "parkbak" || data["version"].as_i64() != Some(1) {
-            return Err(Error::Invalid);
-        }
-        Ok(data)
+        DecodedBackup::read(stream, || false)?.portable(root, domains)
     }
     pub(super) fn portable(
         root: &Path,
-        data: Value,
+        mut data: Value,
         mut domains: impl FnMut(&str, &str) -> Result<Vec<String>>,
     ) -> Result<Self> {
         let mut out = Self {
@@ -135,7 +161,7 @@ impl Import {
             data: Value::Null,
         };
         if !data["settings"].is_null() {
-            let mut incoming = data["settings"].as_object().ok_or(Error::Invalid)?.clone();
+            let mut incoming = object(Some(data["settings"].take()))?;
             super::desktop::portable_theme(&mut incoming)?;
             if !incoming
                 .iter()
@@ -144,18 +170,18 @@ impl Import {
                 return Err(Error::Invalid);
             }
             let mut settings = object(read_json(&root.join("settings.json"))?)?;
-            settings.extend(portable_settings(incoming.clone()));
+            settings.extend(portable_settings(incoming));
             park_domain::settings::normalize(&mut settings);
             out.files.insert("settings.json".into(), settings.into());
         }
         if !data["readingNotes"].is_null() {
             out.files.insert(
                 "reading_notes.json".into(),
-                notes(root, &data["readingNotes"])?,
+                notes(root, &data["readingNotes"].take())?,
             );
         }
         if !data["sources"].is_null() {
-            out.sources(root, &data["sources"], &mut domains)?;
+            out.sources(root, &data["sources"].take(), &mut domains)?;
         }
         out.data = data;
         Ok(out)

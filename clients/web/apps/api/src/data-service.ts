@@ -14,7 +14,8 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { realpath } from 'node:fs/promises';
+import { open, realpath } from 'node:fs/promises';
+import { checkRawZipBudget, streamRawZip } from './raw-zip.js';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { sourceContract } from '@hentai-park/source-contract';
@@ -249,15 +250,15 @@ export function registerDataRoutes(router: FastifyInstance, options: { db: Datab
     if (!files.length) throw fail('NOT_FOUND', 404);
 
     const root = await realpath(options.downloadDir);
-    const verifiedPaths: Array<{ path: string; meta: Row; bytesCount: number }> = [];
+    const verifiedPaths: Array<{ path: string; meta: Row; bytesCount: number; dev:number; ino:number }> = [];
     for (const file of files) {
       if (!file.path || !existsSync(String(file.path))) throw fail('NOT_FOUND', 404);
       const actual = await realpath(String(file.path));
       const rel = relative(root, actual);
       if (rel.startsWith('..') || isAbsolute(rel)) throw fail('BLOCKED', 403);
-      const size = statSync(actual).size;
-      if (size !== Number(file.bytes)) throw fail('OFFLINE_FILE_CHANGED', 409);
-      verifiedPaths.push({ path: actual, meta: JSON.parse(String(file.metadata_json ?? '{}')), bytesCount: size });
+      const stat = statSync(actual);
+      if (!stat.isFile() || stat.size !== Number(file.bytes)) throw fail('OFFLINE_FILE_CHANGED', 409);
+      verifiedPaths.push({ path: actual, meta: JSON.parse(String(file.metadata_json ?? '{}')), bytesCount: stat.size, dev:stat.dev, ino:stat.ino });
     }
 
     const comicMeta = workComicMetadata(db, String(task.source), String(task.work_id), String(task.chapter_id));
@@ -295,21 +296,43 @@ export function registerDataRoutes(router: FastifyInstance, options: { db: Datab
       // Multiple raw files (e.g. HLS or image folder) -> archive as .zip
       const manifest = verifiedPaths.find(file => file.meta.kind === 'manifest');
       const names = new Set<string>();
-      const archiveFiles: ImageFile[] = verifiedPaths.map((f, idx) => {
-        const bytes = readFileSync(f.path);
-        const name = manifest
-          ? relative(dirname(manifest.path), f.path).split(sep).join('/')
-          : String(idx + 1).padStart(6, '0') + '.' + (f.meta.kind === 'image' ? imageExtension(bytes) : 'bin');
-        if (!name.split('/').every(part => /^[a-z0-9][a-z0-9._-]*$/i.test(part)) || names.has(name.toLowerCase())) {
-          throw fail('OFFLINE_FILE_CHANGED', 409);
+      checkRawZipBudget(verifiedPaths.map(f => f.bytesCount));
+      async function openVerified(f: typeof verifiedPaths[number]) {
+        const fd = await open(f.path, 'r');
+        try {
+          const stat = await fd.stat();
+          if (!stat.isFile() || stat.dev !== f.dev || stat.ino !== f.ino || stat.size !== f.bytesCount)
+            throw fail('OFFLINE_FILE_CHANGED', 409);
+          return fd;
+        } catch (error) { await fd.close(); throw error; }
+      }
+      const entries = [];
+      for (const [idx, f] of verifiedPaths.entries()) {
+        let name: string;
+        if (manifest) name = relative(dirname(manifest.path), f.path).split(sep).join('/');
+        else {
+          let ext = 'bin';
+          if (f.meta.kind === 'image') {
+            const fd = await openVerified(f);
+            try {
+              const head = Buffer.alloc(12);
+              const { bytesRead } = await fd.read(head, 0, head.length, 0);
+              ext = imageExtension(head.subarray(0, bytesRead));
+            } finally { await fd.close(); }
+          }
+          name = String(idx + 1).padStart(6, '0') + '.' + ext;
         }
+        if (!name.split('/').every(part => /^[a-z0-9][a-z0-9._-]*$/i.test(part)) || names.has(name.toLowerCase()))
+          throw fail('OFFLINE_FILE_CHANGED', 409);
         names.add(name.toLowerCase());
-        return { name, bytes };
-      });
-      return reply
-        .type('application/zip')
-        .header('content-disposition', attachmentName(baseName + '.zip'))
-        .send(createArchive(archiveFiles));
+        entries.push({ name, size:f.bytesCount, chunks:async function* () {
+          const fd = await openVerified(f);
+          try { yield* fd.createReadStream({ autoClose:false }); } finally { await fd.close(); }
+        } });
+      }
+      const archive = streamRawZip(entries);
+      return reply.type('application/zip').header('content-length', archive.length)
+        .header('content-disposition', attachmentName(baseName + '.zip')).send(archive.stream);
     }
 
     const imageBuffers = verifiedPaths
@@ -442,8 +465,9 @@ export function registerDataRoutes(router: FastifyInstance, options: { db: Datab
       const source = '_local';
       const resourceKey = 'download:' + JSON.stringify([source, id, '_', 'original']);
       const taskId = resourceKey;
-      const existing = db.prepare('SELECT task_id FROM download_tasks WHERE task_id=?').get(taskId);
-      if (existing) return { taskId, workId: id, source };
+      const existing = db.prepare('SELECT source,work_id,status,failure_code,completed_count,total_count FROM download_tasks WHERE task_id=?').get(taskId);
+      if (existing && (existing.source !== source || existing.work_id !== id ||
+          (existing.status !== 'completed' && existing.failure_code !== 'BACKUP_FILES_NOT_INCLUDED'))) throw fail('CONFLICT', 409);
 
       const root = resolve(options.downloadDir);
       const folder = resolve(root, createHash('sha256').update(taskId).digest('hex'));
@@ -456,6 +480,16 @@ export function registerDataRoutes(router: FastifyInstance, options: { db: Datab
       } else {
         const expected = new Set(files.map((_, index) => String(index).padStart(6, '0') + '.bin'));
         if (!lstatSync(folder).isDirectory() || readdirSync(folder).some(name => !expected.has(name))) throw fail('CONFLICT', 409);
+        if (existing?.status === 'completed' && existing.completed_count === files.length && existing.total_count === files.length) {
+          const rows = db.prepare('SELECT resource_key,path,status,bytes FROM download_files WHERE task_id=?').all(taskId);
+          const known = new Map(rows.map(row => [row.resource_key,row]));
+          if (rows.length === files.length && files.every((file, index) => {
+            const row = known.get(resourceKey + ':file:' + index);
+            const path = join(folder, String(index).padStart(6, '0') + '.bin');
+            return row?.status === 'completed' && row.path === path && row.bytes === file.bytes.length &&
+              existsSync(path) && lstatSync(path).isFile() && readFileSync(path).equals(file.bytes);
+          })) return { taskId, workId:id, source };
+        }
       }
 
       try {
@@ -495,7 +529,7 @@ export function registerDataRoutes(router: FastifyInstance, options: { db: Datab
           title,
         );
         db.prepare(
-          "INSERT INTO download_tasks(task_id,source,work_id,chapter_id,variant,resource_key,idempotency_key,status,completed_count,total_count,bytes,created_at,updated_at) VALUES(?,?,?,'_','original',?,?,'completed',?,?,?,?,?)",
+          "INSERT INTO download_tasks(task_id,source,work_id,chapter_id,variant,resource_key,idempotency_key,status,completed_count,total_count,bytes,created_at,updated_at) VALUES(?,?,?,'_','original',?,?,'completed',?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET status='completed',completed_count=excluded.completed_count,total_count=excluded.total_count,bytes=excluded.bytes,failure_code=NULL,speed=NULL,updated_at=excluded.updated_at,version=download_tasks.version+1",
         ).run(
           taskId,
           source,
@@ -508,6 +542,8 @@ export function registerDataRoutes(router: FastifyInstance, options: { db: Datab
           now,
           now,
         );
+        // Restore metadata and page rows atomically inside dataMutation's savepoint.
+        if (existing) db.prepare('DELETE FROM download_files WHERE task_id=?').run(taskId);
         const hashes: Row = {};
         files.forEach((file, index) => {
           const path = join(folder, String(index).padStart(6, '0') + '.bin');
@@ -532,7 +568,7 @@ export function registerDataRoutes(router: FastifyInstance, options: { db: Datab
             ).run(taskId, key, path, file.bytes.length, now, now, JSON.stringify({ kind: 'image' }));
           }
         });
-        db.prepare('INSERT INTO restore_checkpoints(task_id,checkpoint_json,updated_at) VALUES(?,?,?)').run(
+        db.prepare('INSERT INTO restore_checkpoints(task_id,checkpoint_json,updated_at) VALUES(?,?,?) ON CONFLICT(task_id) DO UPDATE SET checkpoint_json=excluded.checkpoint_json,updated_at=excluded.updated_at').run(
           taskId,
           JSON.stringify({ hashes }),
           now,

@@ -33,7 +33,11 @@ internal suspend fun <T> nativeRequest(run:(Request)->T):T = coroutineScope {
 }
 
 internal suspend fun <T> sourceCall(context:Context,proxy:String,run:(SourceService,Request)->T):T =
-    nativeRequest { run(AndroidSources.get(context,proxy),it) }
+    nativeRequest { request ->
+        val service = try { AndroidSources.get(context,proxy) }
+        catch (e: Exception) { RuntimeJournal.sourceFailure(RuntimeJournal.Event.SourceHost,e); throw e }
+        run(service, request)
+    }
 
 internal suspend fun checkOfficialPlugins(context: Context, prefs: ReaderPreferences): Pair<List<PluginChange>, String?> =
     sourceCall(context, prefs.proxy) { service, request ->
