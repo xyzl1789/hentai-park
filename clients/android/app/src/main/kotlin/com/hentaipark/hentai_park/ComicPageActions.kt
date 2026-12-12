@@ -1,11 +1,9 @@
 package com.hentaipark.hentai_park
 
 import android.content.ClipData
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
-import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import java.io.File
@@ -25,7 +23,7 @@ internal fun exportReaderPage(context: Context, original: File, work: String, in
         "image/avif" -> "avif"
         else -> throw IOException()
     }
-    val stem = work.replace(Regex("[^\\p{L}\\p{N}._-]"), "_").take(72)
+    val stem = exportStem(work)
     val name = "hentaipark_${stem}_${index + 1}.$extension"
     if (share) {
         val root = File(context.cacheDir, "shared-pages")
@@ -48,40 +46,7 @@ internal fun exportReaderPage(context: Context, original: File, work: String, in
             throw e
         }
     }
-    val resolver = context.contentResolver
-    var legacyFile: File? = null
-    val columns = ContentValues().apply {
-        put(MediaStore.Images.Media.DISPLAY_NAME, name)
-        put(MediaStore.Images.Media.MIME_TYPE, mime)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/HentaiPark")
-            put(MediaStore.Images.Media.IS_PENDING, 1)
-        } else {
-            @Suppress("DEPRECATION")
-            val album = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "HentaiPark")
-            if (!album.isDirectory && !album.mkdirs()) throw IOException()
-            val target = File.createTempFile(name.substringBeforeLast('.') + "_", ".$extension", album)
-            legacyFile = target
-            @Suppress("DEPRECATION")
-            put(MediaStore.Images.Media.DATA, target.path)
-        }
-    }
-    val uri = try {
-        resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, columns) ?: throw IOException()
-    } catch (e: Exception) {
-        legacyFile?.delete()
-        throw e
-    }
-    try {
-        val output = resolver.openOutputStream(uri) ?: throw IOException()
-        output.use { sink -> original.inputStream().use { it.copyTo(sink) } }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            if (resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null) != 1)
-                throw IOException()
-        }
-    } catch (e: Exception) {
-        resolver.delete(uri, null, null)
-        throw e
-    }
+    saveToGallery(context, MediaExport(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+        Environment.DIRECTORY_PICTURES + "/HentaiPark", name, mime, extension)) { original.inputStream() }
     return null
 }

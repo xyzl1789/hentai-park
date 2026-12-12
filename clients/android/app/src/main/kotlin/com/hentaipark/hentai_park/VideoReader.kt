@@ -4,8 +4,11 @@ import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.View
-import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -32,13 +35,15 @@ import androidx.media3.common.Player
 import androidx.media3.exoplayer.SeekParameters
 import java.io.File
 import java.security.KeyStore
+import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
-import org.json.JSONTokener
 import org.json.JSONObject
 import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 import kotlinx.coroutines.*
@@ -48,9 +53,22 @@ internal object AndroidSources {
     private var service: SourceService? = null
     private var browser: AndroidSourceBrowser? = null
     private var activeProxy: String? = null
+    private var activity: java.lang.ref.WeakReference<android.app.Activity>? = null
+
+    @Synchronized fun attach(activity: android.app.Activity) {
+        this.activity = java.lang.ref.WeakReference(activity)
+        browser?.attach(activity)
+    }
+    @Synchronized fun detach(activity: android.app.Activity) {
+        if (this.activity?.get() === activity) {
+            browser?.detach()
+            this.activity = null
+        }
+    }
 
     @Synchronized
     fun get(context: Context, proxy: String): SourceService {
+        check(WebViewProxy.apply(proxy))
         if (activeProxy == proxy) service?.let { return it }
         val trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
         trust.init(null as KeyStore?)
@@ -75,49 +93,431 @@ internal object AndroidSources {
         browser?.close()
         service = replacement
         browser = nextBrowser
+        activity?.get()?.let { nextBrowser.attach(it) }
         activeProxy = proxy
         return replacement
+    }
+
+    @Synchronized
+    fun clearSource(source: String) {
+        browser?.clearSource(source)
     }
 }
 
 /** Android 浏览器模式的共享请求执行器，Cookie 保存在每个源独立的 WebView Profile。 */
 private class AndroidSourceBrowser(private val context: Context) : SourceBrowser {
+    private val maxEntries = 3
+    private val idleEvictMs = 30_000L
     private val handler = Handler(Looper.getMainLooper())
-    private val entries = ConcurrentHashMap<String, Entry>()
-    private data class Entry(val view: WebView, val profile: String, var origin: String? = null)
-    private data class PageTask(val domains: org.json.JSONArray, val run: () -> Unit)
+    private val slots = Semaphore(maxEntries, true)
+    private val entries = LinkedHashMap<String, Entry>(8, 0.75f, true)
+    private val pending = ConcurrentHashMap<String, CompletableFuture<String>>()
+    private val pendingTasks = ConcurrentHashMap<String, (String) -> Unit>()
+    private val activeRequests = ConcurrentHashMap<String, CompletableFuture<String>>()
+    private val earlyCancellations = ConcurrentHashMap.newKeySet<String>()
+    private val closedMediaSessions = ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var closed = false
+    private var activity: java.lang.ref.WeakReference<android.app.Activity>? = null
+    private val reapRunnable = Runnable { reapIdle() }
+
+    fun attach(owner: android.app.Activity) = handler.post {
+        activity = java.lang.ref.WeakReference(owner)
+        entries.values.toList().forEach { entry ->
+            mount(entry.view)
+            entry.view.url?.let { observeEntryChallenge(entry, it) }
+        }
+    }
+    fun detach() = handler.post {
+        entries.values.forEach { (it.view.parent as? android.view.ViewGroup)?.removeView(it.view) }
+        activity = null
+    }
+    private fun mount(view: WebView) {
+        val root = activity?.get()?.findViewById<android.view.ViewGroup>(android.R.id.content) ?: return
+        if (view.parent === root) return
+        (view.parent as? android.view.ViewGroup)?.removeView(view)
+        root.addView(view, 0, android.view.ViewGroup.LayoutParams(-1, -1))
+    }
+
+    private fun observeEntryChallenge(entry: Entry, url: String) {
+        val generation = entry.generation
+        if (entry.inFlight <= 0) return
+        observeChallengeInput(entry.view, url) {
+            !closed && entries[entry.key] === entry && entry.generation == generation && entry.inFlight > 0
+        }
+    }
+
+    private data class PageTask(
+        val domains: org.json.JSONArray,
+        val result: CompletableFuture<String>,
+        val run: () -> Unit,
+        val fail: (String) -> Unit,
+    )
+
+    private data class Entry(
+        val key: String,
+        val source: String,
+        val mediaSession: String?,
+        val view: WebView,
+        val profile: String,
+        var origin: String? = null,
+        var userAgent: String? = null,
+        var lastSeedSignature: String? = null,
+        var seeding: Boolean = false,
+        var mediaReadyGeneration: Long = -1,
+        val reads: LinkedHashMap<CompletableFuture<String>, () -> Unit> = linkedMapOf(),
+        var ready: Boolean = false,
+        var loading: Boolean = false,
+        var refreshing: Boolean = false,
+        var generation: Long = 0,
+        var documentRequest: String? = null,
+        var documentStatus: Int = 200,
+        var documentConsumed: Boolean = false,
+        var documentDomains: org.json.JSONArray? = null,
+        var inFlight: Int = 0,
+        var lastUsedAt: Long = SystemClock.elapsedRealtime(),
+        val waiting: MutableList<PageTask> = mutableListOf(),
+        val requests: MutableSet<CompletableFuture<String>> = mutableSetOf(),
+    )
+
+    fun clearSource(source: String) {
+        handler.post {
+            val victims = entries.entries.filter { it.value.source == source }.map { it.key }
+            victims.forEach { key -> entries.remove(key)?.let(::destroyEntry) }
+        }
+    }
 
     override fun request(source: String, payload: String): String {
+        val input = runCatching { JSONObject(payload) }.getOrNull() ?: return "{\"error\":\"CONFIG\"}"
+        val closeSession = input.optString("closeSession")
+        if (closeSession.isNotEmpty()) {
+            val sessionKey = "$source\u0000$closeSession"
+            closedMediaSessions.add(sessionKey)
+            handler.post {
+                entries.entries.filter { it.value.source == source && it.value.mediaSession == closeSession }
+                    .map { it.key }.forEach { key -> entries.remove(key)?.let(::destroyEntry) }
+                handler.postDelayed({ closedMediaSessions.remove(sessionKey) }, 60_000L)
+            }
+            return "{}"
+        }
+        val cancelId = input.optString("cancelRequest")
+        if (cancelId.isNotEmpty()) {
+            if (activeRequests[cancelId]?.complete("{\"error\":\"CANCELLED\"}") != true) {
+                earlyCancellations.add(cancelId)
+                handler.postDelayed({ earlyCancellations.remove(cancelId) }, 60_000L)
+            }
+            return "{\"error\":\"CANCELLED\"}"
+        }
+        if (closed) return "{\"error\":\"CANCELLED\"}"
+        val id = input.optString("requestId")
         val result = CompletableFuture<String>()
-        if (!handler.post { execute(source, payload, result) }) return "{\"error\":\"NETWORK\"}"
-        return try { result.get(35, TimeUnit.SECONDS) }
-        catch (_: Exception) { "{\"error\":\"TIMEOUT\"}" }
+        if (id.isNotEmpty()) {
+            activeRequests[id] = result
+            if (earlyCancellations.remove(id)) result.complete("{\"error\":\"CANCELLED\"}")
+        }
+        try {
+            if (result.isDone) return result.get()
+            val deadline = SystemClock.elapsedRealtime() + 35_000L
+            while (!slots.tryAcquire(100, TimeUnit.MILLISECONDS)) {
+                if (result.isDone) return result.get()
+                if (SystemClock.elapsedRealtime() >= deadline) return "{\"error\":\"TIMEOUT\"}"
+            }
+            try {
+            if (closed) return "{\"error\":\"CANCELLED\"}"
+            if (result.isDone) return result.get()
+            if (!handler.post { execute(source, payload, result) }) return "{\"error\":\"NETWORK\"}"
+            return try { result.get(35, TimeUnit.SECONDS) }
+            catch (_: Exception) {
+                result.complete("{\"error\":\"TIMEOUT\"}")
+                "{\"error\":\"TIMEOUT\"}"
+            }
+            } finally { slots.release() }
+        } finally { if (id.isNotEmpty()) activeRequests.remove(id, result) }
     }
 
     private fun execute(source: String, payload: String, result: CompletableFuture<String>) {
+        if (result.isDone) return
+        if (closed) {
+            result.complete("{\"error\":\"CANCELLED\"}")
+            return
+        }
         try {
             val input = JSONObject(payload)
             val origin = input.getString("origin")
-            val entry = entries[source] ?: create().also { entries[source] = it }
-            val run = { fetch(entry, input, result) }
+            val domains = input.optJSONArray("documentDomains") ?: input.optJSONArray("domains") ?: org.json.JSONArray()
             val host = Uri.parse(origin).host
-            if (host.isNullOrBlank() || !allowedHost(host, input.optJSONArray("domains"))) {
+            if (host.isNullOrBlank() || !allowedHost(host, domains)) {
                 result.complete("{\"error\":\"BLOCKED\"}")
                 return
             }
-            val domains = input.optJSONArray("domains") ?: org.json.JSONArray()
-            if (entry.origin != origin || Uri.parse(entry.view.url.orEmpty()).host != host) {
-                entry.origin = origin
-                entry.view.loadUrl(origin)
-                entry.view.tag = PageTask(domains, run)
-            } else run()
+            val mediaSession = input.optString("mediaSession").takeIf { it.isNotEmpty() }
+            if (mediaSession != null && closedMediaSessions.contains("$source\u0000$mediaSession")) {
+                result.complete("{\"error\":\"CANCELLED\"}")
+                return
+            }
+            val blankDocument = !input.optBoolean("allowDocument", true) ||
+                (mediaSession == null && input.optString("redirect") == "error")
+            val baseKey = "$source\u0000${origin.lowercase()}" + when {
+                mediaSession != null -> "\u0000media:$mediaSession"
+                blankDocument -> "\u0000blank"
+                input.has("documentDomains") -> "\u0000image"
+                else -> ""
+            }
+            val old = entries[baseKey]
+            if (input.optBoolean("resetContext") && old != null) {
+                if (old.inFlight > 0 || old.seeding) {
+                    handler.postDelayed({ execute(source, payload, result) }, 50)
+                    return
+                }
+                entries.remove(baseKey)
+                destroyEntry(old)
+            }
+            val entryKey = baseKey
+            val entry = entries[entryKey] ?: run {
+                if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                    result.complete("{\"error\":\"UNSUPPORTED\"}")
+                    return
+                }
+                evictExcess()
+                if (entries.size >= maxEntries) {
+                    handler.postDelayed({ execute(source, payload, result) }, 50)
+                    return
+                }
+                create(entryKey, source, mediaSession).also { entries[entryKey] = it }
+            }
+            entry.inFlight++
+            entry.requests.add(result)
+            entry.lastUsedAt = SystemClock.elapsedRealtime()
+            result.whenComplete { _, _ -> handler.post {
+                entry.requests.remove(result)
+                val wasFirst = entry.reads.keys.firstOrNull() === result
+                entry.reads.remove(result)
+                entry.waiting.removeAll { it.result === result }
+                finishEntry(entry)
+                if (!wasFirst || entries[entryKey] !== entry) return@post
+                if (entry.loading) {
+                    entry.loading = false
+                    entry.ready = false
+                    entry.view.stopLoading()
+                }
+                startNext(entry)
+            } }
+            entry.reads[result] = {
+                startRead(entry, input, domains, blankDocument, result)
+            }
+            if (entry.reads.size == 1) startNext(entry)
         } catch (_: Exception) { result.complete("{\"error\":\"CONFIG\"}") }
     }
 
-    private fun create(): Entry {
+    private fun startNext(entry: Entry) {
+        if (closed || entry.seeding || entries[entry.key] !== entry) return
+        val next = entry.reads.entries.firstOrNull() ?: return
+        if (!next.key.isDone) next.value()
+    }
+
+    private fun startRead(
+        entry: Entry, input: JSONObject, domains: org.json.JSONArray, blankDocument: Boolean,
+        result: CompletableFuture<String>,
+    ) {
+        try {
+            entry.documentDomains = domains
+            val mediaSession = entry.mediaSession
+            val origin = input.getString("origin")
+            val credentials = input.optString("credentials", "include").let {
+                if (it in setOf("omit", "same-origin", "include")) it else "include"
+            }
+            val customUa = input.optString("userAgent").takeIf { it.isNotBlank() }
+            if (customUa != entry.userAgent) {
+                entry.view.settings.userAgentString = customUa ?: WebSettings.getDefaultUserAgent(context)
+                entry.userAgent = customUa
+                entry.ready = false
+            }
+            val cookies = if (credentials == "omit") null else input.optJSONArray("cookies")
+            injectCookies(entry, cookies, domains, credentials, result) {
+                if (closed || result.isDone) return@injectCookies
+                val task = PageTask(
+                    domains,
+                    result,
+                    {
+                        when {
+                            mediaSession == null -> readDocumentOrFetch(entry, input, domains, result)
+                            entry.ready && entry.mediaReadyGeneration == entry.generation ->
+                                fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = false)
+                            else -> waitForMediaDocument(entry, input, domains, result)
+                        }
+                    },
+                    { err -> result.complete("{\"error\":\"$err\"}") },
+                )
+                val originUri = Uri.parse(origin)
+                val sameOrigin = entry.ready && entry.view.url?.let { current ->
+                    val cur = Uri.parse(current)
+                    cur.scheme.equals("https", true) && cur.port in listOf(-1, 443) &&
+                        (cur.host.equals(originUri.host, true) ||
+                            (mediaSession != null && allowedHost(cur.host.orEmpty(), domains)))
+                } == true
+                val loadingSameOrigin = entry.loading && entry.origin?.let { loadingUrl ->
+                    Uri.parse(loadingUrl).host.equals(originUri.host, true)
+                } == true
+                when {
+                    sameOrigin -> task.run()
+                    loadingSameOrigin -> entry.waiting += task
+                    else -> navigateForTask(entry, when {
+                        mediaSession != null -> origin.trimEnd('/') + "/robots.txt"
+                        canReadDocument(input) -> input.optString("url")
+                        else -> origin
+                    }, task,
+                        blankDocument = blankDocument)
+                }
+            }
+        } catch (_: Exception) { result.complete("{\"error\":\"CONFIG\"}") }
+    }
+
+    private fun injectCookies(
+        entry: Entry,
+        cookies: org.json.JSONArray?,
+        domains: org.json.JSONArray,
+        credentials: String,
+        result: CompletableFuture<String>,
+        onDone: () -> Unit,
+    ) {
+        if (credentials == "omit") {
+            onDone()
+            return
+        }
+        val signature = cookies?.toString().orEmpty()
+        if (signature == entry.lastSeedSignature) {
+            onDone()
+            return
+        }
+        val manager = WebViewCompat.getProfile(entry.view).cookieManager
+        fun seeded(success: Boolean) {
+            if (closed || entries[entry.key] !== entry) return
+            entry.seeding = false
+            entry.lastSeedSignature = if (success) signature else null
+            when {
+                entry.reads.keys.firstOrNull() !== result -> startNext(entry)
+                result.isDone -> return
+                !success -> result.complete("{\"error\":\"NETWORK\"}")
+                else -> onDone()
+            }
+        }
+        if (cookies == null || cookies.length() == 0) {
+            entry.seeding = true
+            try {
+                manager.removeAllCookies { seeded(true) }
+            } catch (_: RuntimeException) {
+                seeded(false)
+            }
+            return
+        }
+        val items = buildList {
+            for (i in 0 until cookies.length()) {
+                val row = cookies.optJSONObject(i) ?: continue
+                val url = row.optString("url")
+                val header = row.optString("header")
+                val uri = runCatching { Uri.parse(url) }.getOrNull() ?: continue
+                if (uri.scheme.equals("https", true) && allowedHost(uri.host.orEmpty(), domains) && header.isNotEmpty()) {
+                    add(url to header)
+                }
+            }
+        }
+        if (items.isEmpty()) {
+            onDone()
+            return
+        }
+        var remaining = items.size
+        var allApplied = true
+        entry.seeding = true
+        fun applied(success: Boolean) {
+            if (!success) allApplied = false
+            remaining--
+            if (remaining == 0) seeded(allApplied)
+        }
+        for ((url, header) in items) {
+            try {
+                manager.setCookie(url, header) { applied(it) }
+            } catch (_: RuntimeException) {
+                applied(false)
+            }
+        }
+    }
+
+    private fun navigateForTask(entry: Entry, targetUrl: String, task: PageTask, blankDocument: Boolean = false) {
+        val switching = entry.origin != null
+        entry.mediaReadyGeneration = -1
+        entry.origin = targetUrl
+        entry.documentRequest = targetUrl
+        entry.documentConsumed = false
+        entry.refreshing = false
+        entry.ready = false
+        entry.loading = true
+        entry.waiting += task
+        if (switching) entry.view.stopLoading()
+        if (blankDocument) entry.view.loadDataWithBaseURL(targetUrl, "<html><body></body></html>", "text/html", "UTF-8", null)
+        else entry.view.loadUrl(targetUrl)
+    }
+
+    private fun drainWaiting(entry: Entry, failCode: String? = null) {
+        if (entry.waiting.isEmpty()) return
+        val tasks = entry.waiting.toList()
+        entry.waiting.clear()
+        for (task in tasks) {
+            if (task.result.isDone) continue
+            if (failCode == null) task.run() else task.fail(failCode)
+        }
+    }
+
+    private fun finishEntry(entry: Entry) {
+        entry.inFlight = (entry.inFlight - 1).coerceAtLeast(0)
+        entry.lastUsedAt = SystemClock.elapsedRealtime()
+        handler.removeCallbacks(reapRunnable)
+        if (!closed && entries.isNotEmpty()) handler.postDelayed(reapRunnable, idleEvictMs)
+    }
+
+    private fun evictExcess() {
+        val it = entries.entries.iterator()
+        while (entries.size >= maxEntries && it.hasNext()) {
+            val candidate = it.next().value
+            if (candidate.inFlight == 0 && !candidate.loading) {
+                it.remove()
+                destroyEntry(candidate)
+            }
+        }
+    }
+
+    private fun reapIdle() {
+        val now = SystemClock.elapsedRealtime()
+        val it = entries.entries.iterator()
+        while (it.hasNext()) {
+            val candidate = it.next().value
+            if (candidate.inFlight == 0 && !candidate.loading && now - candidate.lastUsedAt >= idleEvictMs) {
+                it.remove()
+                destroyEntry(candidate)
+            }
+        }
+        if (!closed && entries.isNotEmpty()) handler.postDelayed(reapRunnable, idleEvictMs)
+    }
+
+    private fun destroyEntry(entry: Entry) {
+        drainWaiting(entry, failCode = "CANCELLED")
+        entry.requests.toList().forEach { it.complete("{\"error\":\"CANCELLED\"}") }
+        entry.requests.clear()
+        entry.reads.clear()
+        entry.loading = false
+        entry.ready = false
+        entry.view.stopLoading()
+        (entry.view.parent as? android.view.ViewGroup)?.removeView(entry.view)
+        entry.view.destroy()
+        PlayerProfiles.release(entry.profile, context)
+    }
+
+    private fun create(entryKey: String, source: String, mediaSession: String?): Entry {
         val view = WebView(context)
         val profile = PlayerProfiles.open(view)
-        view.visibility = View.INVISIBLE
+        installChallengeInput(view)
+        lateinit var entry: Entry
+        view.visibility = View.VISIBLE
+        view.alpha = 0.01f
+        view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         view.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -125,26 +525,90 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
             allowFileAccess = false
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         }
-        CookieManager.getInstance().setAcceptThirdPartyCookies(view, false)
-        view.webViewClient = object : WebViewClient() {
-            override fun onPageFinished(view: WebView, url: String) {
-                (view.tag as? PageTask)?.let { task ->
-                    if (allowedHost(Uri.parse(url).host.orEmpty(), task.domains)) {
-                        view.tag = null
-                        task.run()
-                    } else {
-                        view.stopLoading()
-                        view.tag = null
-                    }
+        WebViewCompat.getProfile(view).cookieManager.setAcceptThirdPartyCookies(view, false)
+        view.addJavascriptInterface(object {
+            @JavascriptInterface
+            fun finish(token: String, payload: String) {
+                handler.post {
+                    pendingTasks.remove(token)?.invoke(payload) ?: pending.remove(token)?.complete(payload)
                 }
             }
+        }, "__parkFetchBridge")
+        view.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                entry.generation++
+                entry.documentStatus = 200
+                if (!entry.loading && entry.ready) {
+                    entry.refreshing = true
+                    entry.ready = false
+                    entry.documentConsumed = true
+                }
+            }
+            override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: android.webkit.WebResourceResponse) {
+                if (request.isForMainFrame && (request.url.toString() == view.url || request.url.toString() == entry.documentRequest)) entry.documentStatus = response.statusCode
+            }
+            override fun onPageFinished(view: WebView, url: String) {
+                if (entry.refreshing && !entry.loading) {
+                    if (view.url != url) return
+                    val current = Uri.parse(url)
+                    entry.refreshing = false
+                    entry.ready = current.scheme == "https" && current.port in listOf(-1, 443) &&
+                        current.userInfo == null && allowedHost(current.host.orEmpty(), entry.documentDomains)
+                    if (!entry.ready) {
+                        view.stopLoading()
+                        entry.requests.toList().forEach { it.complete("{\"error\":\"BLOCKED\"}") }
+                    } else observeEntryChallenge(entry, url)
+                    return
+                }
+                if (!entry.loading) return
+                val domains = entry.waiting.firstOrNull()?.domains ?: entry.documentDomains
+                if (allowedHost(Uri.parse(url).host.orEmpty(), domains)) {
+                    observeEntryChallenge(entry, url)
+                    entry.loading = false
+                    entry.ready = true
+                    drainWaiting(entry)
+                } else {
+                    entry.loading = false
+                    entry.ready = false
+                    view.stopLoading()
+                    drainWaiting(entry, failCode = "BLOCKED")
+                }
+            }
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                if (!request.isForMainFrame || (!entry.loading && !entry.refreshing)) return
+                val refreshFailed = entry.refreshing
+                entry.refreshing = false
+                entry.loading = false
+                entry.ready = false
+                view.stopLoading()
+                val code = when (error.errorCode) {
+                    ERROR_HOST_LOOKUP -> "DNS"
+                    ERROR_CONNECT, ERROR_IO -> "CONNECTION"
+                    ERROR_TIMEOUT -> "RECEIVE_TIMEOUT"
+                    ERROR_FAILED_SSL_HANDSHAKE -> "BLOCKED"
+                    else -> "NETWORK"
+                }
+                drainWaiting(entry, failCode = code)
+                if (refreshFailed) entry.requests.toList().forEach { it.complete("{\"error\":\"$code\"}") }
+            }
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val url = request.url.toString()
+                if (!request.isForMainFrame && url == "about:blank") return false
+                if (!request.isForMainFrame && isCloudflareChallengeResource(url)) return false
                 val host = request.url.host.orEmpty()
+                val domains = entry.waiting.firstOrNull()?.domains ?: entry.documentDomains
                 return request.url.scheme != "https" || request.url.port.let { it != -1 && it != 443 } ||
-                    !allowedHost(host, (view.tag as? PageTask)?.domains)
+                    !allowedHost(host, domains)
+            }
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                if (entries[entryKey] === entry) entries.remove(entryKey)
+                destroyEntry(entry)
+                return true
             }
         }
-        return Entry(view, profile)
+        entry = Entry(entryKey, source, mediaSession, view, profile)
+        mount(view)
+        return entry
     }
 
     private fun allowedHost(host: String, domains: org.json.JSONArray?): Boolean {
@@ -155,37 +619,375 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
         }
     }
 
-    private fun fetch(entry: Entry, input: JSONObject, result: CompletableFuture<String>) {
+    private fun canReadDocument(input: JSONObject): Boolean {
+        if (input.optString("redirect") == "error") return false
+        if (!input.optBoolean("allowDocument", true) || input.optBoolean("hasSiteHeaders") || input.optString("method", "GET") != "GET" || !input.isNull("body") ||
+            input.optString("responseType") == "base64" || input.optString("credentials", "include") == "omit") return false
+        val headers = input.optJSONObject("headers") ?: return true
+        val keys = headers.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val value = headers.optString(key)
+            if (!key.equals("accept", true) || !value.contains("text/html", true)) return false
+        }
+        return true
+    }
+
+    private val firewallCheck = """
+        function verificationTitle(title) {
+            return /^(?:Just a moment(?:\.{3}|…)?\s*$|Attention Required!?\s*\|\s*Cloudflare\b)/i.test(title.trim());
+        }
+        function firewallBlocked(status, html) {
+            return status === 403 && /cf-error-details/i.test(html) &&
+                /you have been blocked|why have i been blocked|error(?:\s+code)?[\s:]*10(?:0[69]|20)\b/i.test(html.replace(/<[^>]+>/g, ' '));
+        }
+    """.trimIndent()
+
+    private fun completeBlocked(input: JSONObject, result: CompletableFuture<String>) {
+        result.complete(JSONObject().put("status", 403).put("url", input.getString("url"))
+            .put("headers", JSONObject()).put("bodyBase64", "").put("firewallBlocked", true).toString())
+    }
+
+    private fun requireConfirmation(input: JSONObject, result: CompletableFuture<String>, status: Int) {
+        result.complete(JSONObject().put("status", status).put("url", input.getString("url"))
+            .put("headers", JSONObject()).put("bodyBase64", "").put("confirmationRequired", true).toString())
+    }
+
+    private fun waitForMediaDocument(entry: Entry, input: JSONObject, domains: org.json.JSONArray, result: CompletableFuture<String>) {
+        val started = SystemClock.elapsedRealtime()
+        val deadline = started + 22_000L
+        var stableSince = 0L
+        var stableGeneration = -1L
+        fun poll() {
+            if (closed || result.isDone) return
+            if (SystemClock.elapsedRealtime() >= deadline) {
+                RuntimeJournal.mediaDocument(false, SystemClock.elapsedRealtime() - started, entry.documentStatus)
+                result.complete("{\"error\":\"TIMEOUT\"}")
+                return
+            }
+            val generation = entry.generation
+            entry.view.evaluateJavascript("""(() => {
+              $firewallCheck
+              const html = document.documentElement?.outerHTML || '';
+              if (firewallBlocked(${entry.documentStatus}, html)) return 403;
+              if (document.readyState !== 'complete' || !html.length) return false;
+              if (verificationTitle(document.title) || document.querySelector('#challenge-form,#cf-challenge-running') ||
+                  /(?:window\.)?_cf_chl_opt\s*=/i.test(html)) return 'confirm';
+              return true;
+            })()""") { raw ->
+                if (closed || result.isDone) return@evaluateJavascript
+                if (raw == "403" && generation == entry.generation) {
+                    RuntimeJournal.mediaDocument(false, SystemClock.elapsedRealtime() - started, 403)
+                    completeBlocked(input, result)
+                    return@evaluateJavascript
+                }
+                val missingBootstrap = entry.documentStatus == 404 && entry.view.url == entry.documentRequest &&
+                    entry.documentRequest == input.getString("origin").trimEnd('/') + "/robots.txt"
+                if (generation == entry.generation && entry.ready &&
+                    (raw == "\"confirm\"" || (entry.documentStatus >= 400 && !missingBootstrap))) {
+                    RuntimeJournal.mediaDocument(false, SystemClock.elapsedRealtime() - started, entry.documentStatus)
+                    if (raw == "\"confirm\"") {
+                        requireConfirmation(input, result, entry.documentStatus)
+                    } else {
+                        entry.ready = false
+                        result.complete(JSONObject().put("status", entry.documentStatus)
+                            .put("url", input.getString("url")).put("bodyBase64", "").toString())
+                    }
+                    return@evaluateJavascript
+                }
+                if (raw == "true" && generation == entry.generation && entry.ready) {
+                    if (stableGeneration != generation) { stableGeneration = generation; stableSince = 0 }
+                    if (stableSince == 0L) stableSince = SystemClock.elapsedRealtime()
+                    if (SystemClock.elapsedRealtime() - stableSince >= 500) {
+                        entry.mediaReadyGeneration = generation
+                        RuntimeJournal.mediaDocument(true, SystemClock.elapsedRealtime() - started, entry.documentStatus)
+                        fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = false)
+                        return@evaluateJavascript
+                    }
+                } else stableSince = 0
+                handler.postDelayed(::poll, 250)
+            }
+        }
+        poll()
+    }
+
+    private fun readDocumentOrFetch(entry: Entry, input: JSONObject, domains: org.json.JSONArray, result: CompletableFuture<String>) {
+        fun fallback() = fetch(entry, input, domains, result, input.optBoolean("allowConfirmation", true), input.optBoolean("allowChallenge", true))
+        if (!canReadDocument(input) || entry.documentConsumed || entry.documentRequest != input.optString("url") || !entry.ready) {
+            fallback(); return
+        }
+        val generation = entry.generation
+        val currentUrl = entry.view.url ?: run { fallback(); return }
+        val status = entry.documentStatus
+        val gate = input.optJSONObject("confirmation")?.optString("selector").orEmpty()
+        val script = """(() => {
+            if (document.readyState !== 'complete' || document.contentType !== 'text/html') return null;
+            $firewallCheck
+            const html = document.documentElement?.outerHTML || '';
+            if (firewallBlocked($status, html)) return 403;
+            if (/(?:window\.)?_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']/i.test(html) ||
+                verificationTitle(document.title)) return null;
+            const gate = ${JSONObject.quote(gate)};
+            if (gate && document.querySelector(gate)) return null;
+            const bytes = new TextEncoder().encode(html);
+            if (bytes.length > 16777216) return null;
+            let raw = ''; for (let i=0; i<bytes.length; i+=32768) raw += String.fromCharCode(...bytes.subarray(i,i+32768));
+            return JSON.stringify({status:$status,url:location.href,headers:{'content-type':'text/html; charset=utf-8'},bodyBase64:btoa(raw)});
+        })()""".trimIndent()
+        entry.view.evaluateJavascript(script) { raw ->
+            if (result.isDone) return@evaluateJavascript
+            if (raw == "403" && entry.generation == generation && entry.view.url == currentUrl) {
+                completeBlocked(input, result)
+                return@evaluateJavascript
+            }
+            val payload = runCatching { org.json.JSONTokener(raw).nextValue() as? String }.getOrNull()
+            val value = payload?.let { runCatching { JSONObject(it) }.getOrNull() }
+            if (entry.generation != generation || entry.view.url != currentUrl || value?.optString("url") != currentUrl) {
+                fallback(); return@evaluateJavascript
+            }
+            entry.documentConsumed = true
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.GET_COOKIE_INFO)) runCatching {
+                value.put("cookies", org.json.JSONArray(entry.view.siteSessionCookies(currentUrl)))
+                value.put("userAgent", entry.view.settings.userAgentString)
+            }
+            result.complete(value.toString())
+        }
+    }
+
+    private fun fetch(
+        entry: Entry,
+        input: JSONObject,
+        domains: org.json.JSONArray,
+        result: CompletableFuture<String>,
+        allowConfirmation: Boolean,
+        allowChallenge: Boolean = true,
+    ) {
+        val token = UUID.randomUUID().toString()
+        val credentials = input.optString("credentials", "include").let {
+            if (it in setOf("omit", "same-origin", "include")) it else "include"
+        }
+        // Fetch's "error" mode conflates redirects and connection failures.
+        val redirect = if (input.optString("redirect") == "error") "manual" else "follow"
+        val maxBytes = input.optInt("maxBytes", 16 * 1024 * 1024).coerceIn(1, 32 * 1024 * 1024)
+        val timeoutMs = input.optLong("timeoutMs", 30_000L).coerceIn(1_000L, 45_000L)
+        val confirmation = if (input.optString("method", "GET") == "GET") {
+            input.optJSONObject("confirmation")?.takeIf { it.optJSONObject("auto") != null }
+        } else null
+
+        pending[token] = result
+        pendingTasks[token] = { payload ->
+            if (!closed && !result.isDone) {
+                val obj = runCatching { JSONObject(payload) }.getOrNull()
+                if (obj != null && obj.optBoolean("_needsChallenge") && allowChallenge) {
+                    val target = input.optString("url")
+                    val targetUri = runCatching { Uri.parse(target) }.getOrNull()
+                    if (targetUri != null && targetUri.scheme.equals("https", true) && allowedHost(targetUri.host.orEmpty(), domains)) {
+                        val task = PageTask(domains, result, {
+                            val deadline = SystemClock.elapsedRealtime() + 22_000L
+                            var stableSince = 0L
+                            var stableGeneration = -1L
+                            fun poll() {
+                                if (closed || result.isDone) return
+                                if (SystemClock.elapsedRealtime() >= deadline) {
+                                    fetch(entry, input, domains, result, allowConfirmation, allowChallenge = false)
+                                    return
+                                }
+                                val generation = entry.generation
+                                entry.view.evaluateJavascript("""(() => {
+                                  $firewallCheck
+                                  const html = document.documentElement?.outerHTML || '';
+                                  if (firewallBlocked(${entry.documentStatus}, html)) return 403;
+                                  const challenge = /(?:window\.)?_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']/i.test(html) ||
+                                    verificationTitle(document.title);
+                                  return document.readyState === 'complete' && html.length > 200 && !challenge;
+                                })()""") { value ->
+                                    if (closed || result.isDone) return@evaluateJavascript
+                                    if (value == "403" && generation == entry.generation) {
+                                        completeBlocked(input, result)
+                                        return@evaluateJavascript
+                                    }
+                                    if (value == "true" && generation == entry.generation) {
+                                        if (stableGeneration != generation) { stableSince = 0L; stableGeneration = generation }
+                                        if (stableSince == 0L) stableSince = SystemClock.elapsedRealtime()
+                                        if (SystemClock.elapsedRealtime() - stableSince >= 500) {
+                                            fetch(entry, input, domains, result, allowConfirmation, allowChallenge = false)
+                                            return@evaluateJavascript
+                                        }
+                                    } else stableSince = 0L
+                                    handler.postDelayed(::poll, 250)
+                                }
+                            }
+                            poll()
+                        }, { err -> result.complete("{\"error\":\"$err\"}") })
+                        navigateForTask(entry, target, task)
+                    } else result.complete("{\"error\":\"BLOCKED\"}")
+                } else if (obj != null && obj.optBoolean("_needsConfirmation") && confirmation != null && !allowConfirmation) {
+                    result.complete(JSONObject().put("status", obj.optInt("status", 200))
+                        .put("url", obj.optString("url"))
+                        .put("headers", JSONObject().put("content-type", "text/html"))
+                        .put("bodyBase64", "").put("confirmationRequired", true).toString())
+                } else if (obj != null && obj.optBoolean("_needsConfirmation") && confirmation != null) {
+                    val gateUrl = obj.optString("url")
+                    val gateUri = runCatching { Uri.parse(gateUrl) }.getOrNull()
+                    if (gateUri != null && gateUri.scheme.equals("https", true) && allowedHost(gateUri.host.orEmpty(), domains)) {
+                        val confirmTask = PageTask(
+                            domains,
+                            result,
+                            {
+                                runDeclarativeConfirmation(
+                                    entry.view,
+                                    gateUrl,
+                                    confirmation,
+                                    handler,
+                                    { closed || result.isDone },
+                                ) { confirmed ->
+                                    if (!closed && !result.isDone) {
+                                        if (confirmed) fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = allowChallenge)
+                                        else result.complete(JSONObject().put("status", obj.optInt("status", 200))
+                                            .put("url", gateUrl).put("headers", JSONObject().put("content-type", "text/html"))
+                                            .put("bodyBase64", "").put("confirmationRequired", true).toString())
+                                    }
+                                }
+                            },
+                            { _ -> if (!closed && !result.isDone) fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = allowChallenge) },
+                        )
+                        val currentUrl = entry.view.url.orEmpty()
+                        if (entry.ready && currentUrl == gateUrl) {
+                            confirmTask.run()
+                        } else {
+                            navigateForTask(entry, gateUrl, confirmTask)
+                        }
+                    } else {
+                        fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = allowChallenge)
+                    }
+                } else if (obj != null && obj.has("status")) {
+                    if (credentials != "omit" && WebViewFeature.isFeatureSupported(WebViewFeature.GET_COOKIE_INFO)) {
+                        val finalUrl = obj.optString("url")
+                        if (finalUrl.startsWith("https://")) {
+                            runCatching {
+                                obj.put("cookies", org.json.JSONArray(entry.view.siteSessionCookies(finalUrl)))
+                                obj.put("userAgent", entry.view.settings.userAgentString)
+                            }
+                        }
+                    }
+                    result.complete(obj.toString())
+                } else {
+                    result.complete(payload)
+                }
+            }
+        }
+        result.whenComplete { value, _ ->
+            pending.remove(token)
+            pendingTasks.remove(token)
+            if (value in setOf("{\"error\":\"TIMEOUT\"}", "{\"error\":\"CANCELLED\"}")) handler.post {
+                if (entries[entry.key] === entry) runCatching {
+                    entry.view.evaluateJavascript("globalThis.__parkBrowserRequests?.get(${JSONObject.quote(token)})?.abort()", null)
+                }
+            }
+        }
+
+        val gateSelector = confirmation?.optString("selector").orEmpty()
+        val payloadJson = JSONObject()
+            .put("url", input.optString("url"))
+            .put("method", input.optString("method", "GET"))
+            .put("headers", input.optJSONObject("headers") ?: JSONObject())
+            .put("body", if (input.isNull("body")) JSONObject.NULL else input.opt("body"))
+            .toString()
         val script = """
             (() => {
-              const p = JSON.parse(${JSONObject.quote(input.toString())});
-              const init = {method:p.method, headers:p.headers || {}, credentials:'include', redirect:'follow'};
-              if (p.body !== null && p.body !== undefined) init.body = p.body;
-              return fetch(p.url, init).then(async r => {
-                const bytes = new Uint8Array(await r.arrayBuffer());
-                if (bytes.length > 16777216) throw new Error('LIMIT');
-                let raw = '';
-                for (let i = 0; i < bytes.length; i += 32768) raw += String.fromCharCode(...bytes.subarray(i, i + 32768));
-                return JSON.stringify({status:r.status,url:r.url,headers:Object.fromEntries(r.headers.entries()),bodyBase64:btoa(raw)});
-              }).catch(() => JSON.stringify({error:'NETWORK'}));
+              const bridge = window.__parkFetchBridge;
+              const token = ${JSONObject.quote(token)};
+              try {
+                const p = JSON.parse(${JSONObject.quote(payloadJson)});
+                const gateSelector = ${JSONObject.quote(gateSelector)};
+                $firewallCheck
+                const ac = new AbortController();
+                const requests = globalThis.__parkBrowserRequests ||= new Map();
+                requests.set(token, ac);
+                const timer = setTimeout(() => ac.abort(), $timeoutMs);
+                const init = {method:p.method, headers:p.headers || {}, credentials:${JSONObject.quote(credentials)}, redirect:${JSONObject.quote(redirect)}, referrerPolicy:'strict-origin-when-cross-origin', signal:ac.signal};
+                if (p.body !== null && p.body !== undefined) init.body = p.body;
+                fetch(p.url, init).then(async r => {
+                  if (init.redirect === 'manual' &&
+                      (r.type === 'opaqueredirect' || [301,302,303,307,308].includes(r.status))) {
+                    bridge.finish(token, JSON.stringify({error:'BLOCKED'}));
+                    return;
+                  }
+                  const reader = r.body?.getReader();
+                  const chunks = [];
+                  let length = 0;
+                  if (reader) {
+                    for (;;) {
+                      const part = await reader.read();
+                      if (part.done) break;
+                      length += part.value.length;
+                      if (length > $maxBytes) { await reader.cancel(); throw new Error('LIMIT'); }
+                      chunks.push(part.value);
+                    }
+                  }
+                  const bytes = new Uint8Array(length);
+                  let offset = 0;
+                  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+                  const ctype = (r.headers.get('content-type') || '').toLowerCase();
+                  const html = r.status === 403 || ctype.includes('text/html') ?
+                    new TextDecoder().decode(bytes.subarray(0, 65536)) : '';
+                  if (firewallBlocked(r.status, html)) {
+                    bridge.finish(token, JSON.stringify({status:403,url:r.url,headers:{},bodyBase64:'',firewallBlocked:true}));
+                    return;
+                  }
+                  const isHtml = ctype.includes('text/html');
+                  const title = isHtml && /<title[^>]*>([^<]*)<\/title>/i.exec(html)?.[1];
+                  const marked = r.headers.get('cf-mitigated') === 'challenge' ||
+                    (isHtml && /_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']/i.test(html));
+                  if ((title && verificationTitle(title)) || (marked && p.method !== 'GET')) {
+                    bridge.finish(token, JSON.stringify({status:r.status,url:r.url,headers:{},bodyBase64:'',confirmationRequired:true}));
+                    return;
+                  }
+                  if (${if (allowChallenge && input.optString("method", "GET") == "GET") "true" else "false"} &&
+                      marked) {
+                    bridge.finish(token, JSON.stringify({_needsChallenge:true}));
+                    return;
+                  }
+                  if (gateSelector && ctype.includes('text/html') && bytes.length <= 2097152) {
+                    const doc = new DOMParser().parseFromString(new TextDecoder().decode(bytes), 'text/html');
+                    if (doc.querySelector(gateSelector)) {
+                      bridge.finish(token, JSON.stringify({_needsConfirmation:true, url:r.url, status:r.status}));
+                      return;
+                    }
+                  }
+                  let raw = '';
+                  for (let i = 0; i < bytes.length; i += 32768) raw += String.fromCharCode(...bytes.subarray(i, i + 32768));
+                  bridge.finish(token, JSON.stringify({status:r.status,url:r.url,headers:Object.fromEntries(r.headers.entries()),bodyBase64:btoa(raw)}));
+                }).catch(e => bridge.finish(token, JSON.stringify({error:e?.name === 'AbortError' ? 'RECEIVE_TIMEOUT' : e?.message === 'LIMIT' ? 'LIMIT' : 'NETWORK'})))
+                  .finally(() => { requests.delete(token); clearTimeout(timer); });
+                return 'PENDING';
+              } catch (_) {
+                bridge.finish(token, JSON.stringify({error:'NETWORK'}));
+                return 'ERROR';
+              }
             })()
         """.trimIndent()
         try {
             entry.view.evaluateJavascript(script) { raw ->
-                try {
-                    result.complete(JSONTokener(raw).nextValue() as? String ?: "{\"error\":\"NETWORK\"}")
-                } catch (_: Exception) { result.complete("{\"error\":\"NETWORK\"}") }
+                if (raw == null || raw == "null") {
+                    pendingTasks.remove(token)
+                    pending.remove(token)?.complete("{\"error\":\"NETWORK\"}")
+                }
             }
-        } catch (_: Exception) { result.complete("{\"error\":\"NETWORK\"}") }
+        } catch (_: Exception) {
+            pendingTasks.remove(token)
+            pending.remove(token)?.complete("{\"error\":\"NETWORK\"}")
+        }
     }
 
     fun close() {
+        closed = true
         handler.post {
-            entries.values.forEach { entry ->
-                entry.view.stopLoading()
-                entry.view.destroy()
-                PlayerProfiles.release(entry.profile, context)
-            }
+            handler.removeCallbacks(reapRunnable)
+            pendingTasks.clear()
+            pending.values.forEach { it.complete("{\"error\":\"CANCELLED\"}") }
+            pending.clear()
+            entries.values.toList().forEach(::destroyEntry)
             entries.clear()
         }
     }
@@ -282,6 +1084,35 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
     var line by remember { mutableIntStateOf(-1) }
     var attempt by remember { mutableIntStateOf(0) }
     var error by remember { mutableStateOf<String?>(null) }
+    var needsConfirmation by remember { mutableStateOf(false) }
+    var requestedPage by remember { mutableStateOf<PlaybackConfirmation?>(null) }
+    var playingRoute by remember { mutableStateOf<PlaybackSession?>(null) }
+    DisposableEffect(requestedPage) {
+        val page = requestedPage
+        onDispose { page?.session?.close() }
+    }
+    var visiting by remember(work.source, chapter.id, prefs.proxy) { mutableStateOf(false) }
+    var confirmation by remember { mutableStateOf<PlaybackConfirmation?>(null) }
+    LaunchedEffect(visiting, work.source, chapter.id, prefs.proxy) {
+        if (!visiting) return@LaunchedEffect
+        if (requestedPage != null) return@LaunchedEffect
+        var acquired: PlaybackConfirmation? = null
+        try {
+            sourceCall(context, prefs.proxy) { service, request ->
+                acquired = service.playbackConfirmation(work.source, request)
+            }
+            confirmation = acquired
+            awaitCancellation()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (failure: Exception) {
+            visiting = false
+            error = sourceMessage(failure)
+        } finally {
+            confirmation = null
+            acquired?.session?.close()
+        }
+    }
     var saveError by remember { mutableStateOf(false) }
     var menu by rememberSaveable { mutableStateOf<String?>(null) }
     var preview by remember { mutableStateOf<Long?>(null) }
@@ -371,7 +1202,15 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
                 if (reason == Player.DISCONTINUITY_REASON_SEEK) save()
             }
-            override fun onPlayerError(failure: PlaybackException) { error = "媒体播放失败" }
+            override fun onPlayerError(failure: PlaybackException) {
+                try {
+                    playingRoute?.checkStream()
+                    error = "媒体播放失败"
+                } catch (problem: SourceFailure) {
+                    needsConfirmation = problem is SourceFailure.ConfirmationRequired
+                    error = sourceMessage(problem)
+                }
+            }
         }
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -405,6 +1244,8 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
         var acquired: VideoLines? = null
         try {
             error = null
+            needsConfirmation = false
+            requestedPage = null
             if (!positionLoaded) { resume=writer.resume();positionLoaded=true }
             if (work.downloaded) {
                 local = withContext(Dispatchers.IO) { store.videoFile(key) }
@@ -413,7 +1254,7 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                     acquired = AndroidSources.get(context, prefs.proxy).videoLines(work.source, work.workId, chapter.id, request)
                 }
                 val available = acquired!!.options()
-                web = acquired!!.webPlayback()
+                web = acquired.webPlayback()
                 options = available
                 lines = acquired
                 line = if (available.isEmpty()) -1 else available.indexOfFirst { it.preferred }.coerceAtLeast(0)
@@ -421,7 +1262,11 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
             awaitCancellation()
         } catch (cancel: CancellationException) { throw cancel }
         catch (failure: StorageException) { error = storageMessage(failure) }
-        catch (_: SourceFailure.LoginRequired) { error = "这个站点需要登录后才能浏览" }
+        catch (failure: SourceFailure) {
+            needsConfirmation = failure is SourceFailure.ConfirmationRequired
+            if (needsConfirmation) requestedPage = request.takePlaybackConfirmation()
+            error = sourceMessage(failure)
+        }
         catch (_: Exception) { error = "媒体播放失败" }
         finally {
             request.cancel()
@@ -450,16 +1295,22 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                     route = available!!.play(line, request)
                     Uri.parse(route.localUrl())
                 }
+                playingRoute = route
                 player.setMediaItem(MediaItem.fromUri(uri), resume)
             }
             player.prepare()
             player.playWhenReady = wantedPlay && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
             awaitCancellation()
         } catch (cancel: CancellationException) { throw cancel }
+        catch (failure: SourceFailure) {
+            needsConfirmation = failure is SourceFailure.ConfirmationRequired
+            error = sourceMessage(failure)
+        }
         catch (_: Exception) { error = "媒体播放失败" }
         finally {
             request.cancel()
             withContext(NonCancellable) { cancellation.cancelAndJoin() }
+            if (playingRoute === route) playingRoute = null
             route?.revoke()
             route?.close()
             request.close()
@@ -504,7 +1355,7 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                 Column(Modifier.fillMaxSize()) {
                     Box(if (fullscreen) Modifier.fillMaxSize() else Modifier.fillMaxWidth().height(stageHeight)) {
                         key(webTarget) {
-                            WebVideo(webTarget, webPosition, webPaused, { seconds, paused ->
+                            WebVideo(webTarget, work.source, prefs, webPosition, webPaused, { seconds, paused ->
                                 webPosition = seconds
                                 webPaused = paused
                             }, onFullscreen = { expanded ->
@@ -554,24 +1405,31 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                         Modifier.align(androidx.compose.ui.Alignment.Center), style = MaterialTheme.typography.titleLarge)
                 }
             }
-        } else if (queue == null) {
-            Box(Modifier.weight(1f)) {
-                Failure(error!!, prefs::tr) {
-                    if (ready) { resume=player.currentPosition;wantedPlay=player.playWhenReady }
-                    ready = false
-                    player.stop()
-                    attempt++
-                }
-            }
         } else {
-            Column(Modifier.weight(1f)) {
-                Failure(error!!, prefs::tr) {
-                    if (ready) { resume=player.currentPosition;wantedPlay=player.playWhenReady }
-                    ready = false
-                    player.stop()
-                    attempt++
+            fun retryPlayback() {
+                if (ready) {
+                    resume = player.currentPosition
+                    wantedPlay = player.playWhenReady
                 }
-                queue.next?.let { TextButton(onClick = it) { Text(prefs.tr("跳过")) } }
+                ready = false
+                player.stop()
+                attempt++
+            }
+            Column(Modifier.weight(1f).fillMaxWidth(), horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
+                Box(Modifier.weight(1f)) { Failure(error!!, prefs::tr, ::retryPlayback) }
+                if (needsConfirmation) {
+                    Button(onClick = { visiting = true }, enabled = !visiting) { Text(prefs.tr("去确认")) }
+                }
+                queue?.next?.let { TextButton(onClick = it) { Text(prefs.tr("跳过")) } }
+            }
+            if (visiting) (requestedPage ?: confirmation)?.let { page ->
+                ManualSitePage(page.url, prefs, "重新读取原内容",
+                    cancel = { visiting = false },
+                    finish = {
+                        visiting = false
+                        retryPlayback()
+                    },
+                    playback = page)
             }
         }
         if (queue?.saveFailed == true) Text(prefs.tr("保存失败"))

@@ -31,7 +31,7 @@ internal sealed class NovelTextView : UserControl
         for (var i = 0; i < columns; i++)
         {
             layout.ColumnDefinitions.Add(new ColumnDefinition());
-            var stack = new StackPanel { Spacing = 14 };
+            var stack = new StackPanel { Spacing = AppSettings.Instance.NovelParagraphGap };
             if (columns == 1) { stack.MaxWidth = 720; stack.HorizontalAlignment = HorizontalAlignment.Center; }
             int index = i;
             PointerEventHandler selectColumn = (_, _) => column = index;
@@ -51,12 +51,19 @@ internal sealed class NovelTextView : UserControl
             var run = new Run { Text = text };
             var block = new TextBlock
             {
-                FontFamily = settings.NovelFont == "serif" ? ParkTheme.SerifFont : ParkTheme.SansFont,
-                FontSize = settings.NovelFontSize, LineHeight = settings.NovelFontSize * 1.75,
+                FontFamily = settings.NovelFont switch {
+                    "monospace" => new FontFamily("Consolas"),
+                    "serif" => ParkTheme.SerifFont,
+                    _ => ParkTheme.SansFont
+                },
+                FontSize = settings.NovelFontSize, LineHeight = settings.NovelFontSize * settings.NovelLineHeight,
+                CharacterSpacing = (int)Math.Round(settings.NovelLetterSpacing * 1000 / settings.NovelFontSize),
+                FontWeight = settings.NovelBold ? Microsoft.UI.Text.FontWeights.Bold : Microsoft.UI.Text.FontWeights.Normal,
+                TextAlignment = settings.NovelJustify ? TextAlignment.Justify : TextAlignment.DetectFromContent,
                 Foreground = ParkTheme.Current.OnSurface,
                 TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true
             };
-            block.Inlines.Add(new Run { Text = "　　" });
+            if (settings.NovelIndent) block.Inlines.Add(new Run { Text = "　　" });
             block.Inlines.Add(run);
             var index = columns == 2 && i >= half ? 1 : 0;
             stacks[index].Children.Add(block);
@@ -69,6 +76,20 @@ internal sealed class NovelTextView : UserControl
         Loaded += (_, _) => Restore();
         SizeChanged += (_, _) => { if (IsLoaded) Restore(); };
         viewer.ViewChanged += (_, args) => { if (!args.IsIntermediate) SavePosition(); };
+    }
+
+    internal (int Start, string Quote)? SelectedRange()
+    {
+        foreach (var paragraph in paragraphs)
+        {
+            var selected = paragraph.Block.SelectedText;
+            if (string.IsNullOrEmpty(selected)) continue;
+            int delta = paragraph.Block.SelectionStart.Offset - paragraph.Run.ContentStart.Offset;
+            int first = Math.Clamp(delta, 0, paragraph.Length);
+            int last = Math.Clamp(delta + selected.Length, first, paragraph.Length);
+            if (last > first) return (paragraph.Start + first, paragraph.Run.Text[first..last]);
+        }
+        return null;
     }
 
     // 使用真实排版得到的行位置，缩进与段间分隔符各自只计算一次。

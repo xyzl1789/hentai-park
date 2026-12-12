@@ -87,7 +87,7 @@ public struct SiteSettings: Sendable {
   private let copy: CopyCatalog
   public func localized(_ key: String) -> String { copy.text(key: key, params: [:]) }
 
-  fileprivate init(manifest raw: String, locale: String, state: SiteOptionState, account: SiteAccount?) throws {
+  fileprivate init(manifest raw: String, locale: String, state: SiteOptionState, account: SiteAccount?, management: Bool) throws {
     struct Manifest: Decodable {
       let name: String
       let account: SiteLoginForm?
@@ -98,7 +98,7 @@ public struct SiteSettings: Sendable {
     guard let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw SiteReadError.malformed }
     let words = try fields["i18n"].map { String(decoding: try JSONSerialization.data(withJSONObject: $0), as: UTF8.self) }
     copy = try CopyCatalog(locale: locale, pluginJson: words)
-    name = manifest.name; login = manifest.account; options = manifest.settings ?? []
+    name = manifest.name; login = management ? nil : manifest.account; options = manifest.settings ?? []
     self.state = state; self.account = account
   }
 }
@@ -114,26 +114,26 @@ extension ProgressSession {
     }
   }
 
-  public func siteSettings(_ library: SourceLibrary, source: String, locale: String) async throws -> SiteSettings {
+  public func siteSettings(_ library: SourceLibrary, source: String, locale: String, management: Bool = false) async throws -> SiteSettings {
     let root = directory
     return try await run { _, request in
       let service = try library.service(directory: root, request: request)
-      let manifest = try service.sourceManifest(source: source, request: request)
-      let options = try service.sourceOptions(source: source, request: request)
+      let manifest = try management ? service.pluginManifest(key: source, request: request) : service.sourceManifest(source: source, request: request)
+      let options = try management ? service.pluginOptions(source: source, request: request) : service.sourceOptions(source: source, request: request)
       let state = try JSONDecoder().decode(SiteOptionState.self, from: Data(options.utf8))
       struct Status: Decodable { struct Features: Decodable { let status: Bool? }; let capabilities: Features? }
       let capabilities = try JSONDecoder().decode(Status.self, from: Data(manifest.utf8))
-      let account = capabilities.capabilities?.status == true ? try service.siteAccount(source: source, request: request) : nil
-      return try SiteSettings(manifest: manifest, locale: locale, state: state, account: account)
+      let account = !management && capabilities.capabilities?.status == true ? try service.siteAccount(source: source, request: request) : nil
+      return try SiteSettings(manifest: manifest, locale: locale, state: state, account: account, management: management)
     }
   }
 
-  public func changeSiteOption(_ library: SourceLibrary, source: String, key: String, value: PluginOptionValue) async throws -> SiteOptionState {
+  public func changeSiteOption(_ library: SourceLibrary, source: String, key: String, value: PluginOptionValue, management: Bool = false) async throws -> SiteOptionState {
     let root = directory
     let encoded = String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
     return try await run { _, request in
       let service = try library.service(directory: root, request: request)
-      let response = try service.setSourceOption(source: source, name: key, jsonValue: encoded, request: request)
+      let response = try management ? service.setPluginOption(source: source, name: key, jsonValue: encoded, request: request) : service.setSourceOption(source: source, name: key, jsonValue: encoded, request: request)
       return try JSONDecoder().decode(SiteOptionState.self, from: Data(response.utf8))
     }
   }

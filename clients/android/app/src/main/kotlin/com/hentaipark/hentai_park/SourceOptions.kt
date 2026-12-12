@@ -20,6 +20,9 @@ import org.json.JSONObject
 import uniffi.park_ffi.CopyCatalog
 import uniffi.park_ffi.SiteAccount
 
+// 站点设置允许用 options 作为 values 的别名，两处显示共用同一份选项。
+private fun JSONObject.settingChoices() = (optJSONArray("values") ?: optJSONArray("options")).objects()
+
 @Composable
 internal fun SourceOptions(source:String,prefs:ReaderPreferences,onSignedIn:(()->Unit)?=null,promptManaged:Boolean=false,openLogin:Boolean=false,disabled:Boolean=false,leave:()->Unit){
     val context=LocalContext.current
@@ -170,7 +173,7 @@ internal fun SourceOptions(source:String,prefs:ReaderPreferences,onSignedIn:(()-
             }else{
                 val current=when{
                     type=="password" || spec.optBoolean("secret")->if(key in options.optJSONArray("configured").strings()) "••••••" else prefs.tr("未设置")
-                    type=="select"->spec.optJSONArray("values").objects().find{it.opt("value")==value}?.optString("label")?.let(::label).orEmpty()
+                    type=="select"->spec.settingChoices().find{it.opt("value")==value}?.optString("label")?.let(::label).orEmpty()
                     else->value?.takeUnless{it==JSONObject.NULL}?.toString().orEmpty()
                 }
                 OutlinedButton(enabled=!busy,onClick={edit=spec}){Text(listOf(title,current).filter{it.isNotBlank()}.joinToString(" · "))}
@@ -185,7 +188,7 @@ internal fun SourceOptions(source:String,prefs:ReaderPreferences,onSignedIn:(()-
         val choices=spec.optString("type")=="select"
         AlertDialog(onDismissRequest={edit=null},title={Text(label(spec.optString("label",key)))},text={
             if(choices)Column(Modifier.verticalScroll(rememberScrollState())){
-                for(choice in spec.optJSONArray("values").objects())
+                for(choice in spec.settingChoices())
                     TextButton(onClick={save(key,choice.get("value"))}){Text(label(choice.optString("label",choice.optString("value"))))}
             }else OptionField(draft,{draft=it},label(spec.optString("label",key)),secret)
         },confirmButton={if(!choices)TextButton(onClick={save(key,draft)}){Text(prefs.tr("保存"))}},

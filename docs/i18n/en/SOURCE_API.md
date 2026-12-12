@@ -12,8 +12,8 @@ The Simplified Chinese version of this document is authoritative. Site rules sta
 
 ### Runtime environment
 
-- Plugins run in a headless WebView inside the app, with modern JS and `DOMParser`. The native layer provides crypto, cookies and native HTTP; native HTTP has no CORS restrictions, while browser networking and media follow their own rules below.
-- A plugin's runtime starts the first time the site is used and is released after about 5 idle minutes, or when more than 6 are running. Manifests are cached by "script SHA-256 + runtime version", so launching the app doesn't run plugins. Don't assume a plugin is running as soon as the app starts.
+- Plugins run in their own JS engine inside the app (embedded QuickJS in the core on Android and Apple, QuickJS in a server-side subprocess on Web, a headless WebView2 on Windows), with modern JS and `DOMParser`. The native layer provides crypto, cookies and native HTTP; native HTTP has no CORS restrictions, while browser networking and media follow their own rules below.
+- The host starts and releases runtimes as needed. Do not assume the script runs at app startup or that global variables persist between calls.
 - The same runtime ([`assets/runtime/park_runtime.js`](../../../assets/runtime/park_runtime.js)) also runs in Node, so you can smoke-test against real sites while developing. The Node host is a development tool, not a security sandbox for untrusted scripts.
 
 ### A minimal plugin
@@ -163,6 +163,8 @@ Sources that allow anonymous access but require login for recommendations declar
 
 The client reserves `siteUserAgent`, `siteRequestHeaders`, and `siteCookieImport`. Plugins do not declare these site settings and cannot read them through `this.config`.
 
+Android browser requests apply supported custom site headers and reject automatic redirects to prevent header leakage to other origins. Headers forbidden by the browser cause a configuration error. Site windows attach these headers to the initial navigation only and block cross-host redirects when custom headers are present.
+
 `feeds[].options`, `searchFilters` and `settings` share one format:
 
 ```js
@@ -268,7 +270,7 @@ media: { mode: 'native', scope: 'session', origin: 'https://example.com' },
 
 ### Isolation and security
 
-- Each plugin runs in its **own** JS environment (its own headless WebView), so plugins can't see each other's globals; the native bridge knows which environment called it, so a script can't impersonate another plugin.
+- Each plugin runs in its **own** JS environment (its own QuickJS engine on Android, Apple and Web; its own headless WebView2 on Windows), so plugins can't see each other's globals; the native bridge knows which environment called it, so a script can't impersonate another plugin.
 - Each plugin has its **own cookie jar**: its requests carry and store only its own cookies.
 - Secure cookies are never sent over HTTP. Opening verification pages and importing browser cookies are checked against the installed plugin's `domains`, keeping available security attributes and expiry. Clearing a site's cookies or uninstalling also closes its browser session and clears that site's browser cookies; browser cookies are shared by the system, so plugins declaring the same site are affected by that clean-up.
 - `domains` declares which sites a plugin belongs to (registrable domains, subdomains included). Only these sites' cookies sync with the built-in browser (shared by Cloudflare verification and web sign-in), and `network.origin` in browser mode must belong to them. If omitted, they're derived from `homepage`, `network.origin` and `account.cookieUrl/loginUrl`.
@@ -445,6 +447,8 @@ async textChapter(id, chapterId) {
 ### Online games: `onlineGame`
 
 Online game plugins declare `type: 'game', category: 'onlineGame'`; works set `mediaKind: 'game'`. On play, `onlineGame(workId)` returns `{kind: 'html', url, storageId?}`; Flash returns `{kind: 'flash', url, player, storageId?}`, with a SWF URL and a Ruffle script on the same host. URLs must use HTTPS on port 443 without credentials. `storageId` is the stable site-specific game identity, falling back to workId, and must not contain credentials.
+
+On Web, the optional `resourceDomains` array can list up to 32 domains for game subresources. The existing navigation permissions still apply to the main document and iframes.
 
 
 ### Games: `gameResources` / `resolveGameResource`

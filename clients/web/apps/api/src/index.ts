@@ -1,6 +1,6 @@
 import {readdir,readFile,stat} from 'node:fs/promises';
 import {Maintenance} from './maintenance.js';
-import {validatePreferences,preferenceDefaults} from '@hentai-park/domain-model';
+import {validatePreferences,preferenceDefaults,keywordHistoryBuckets,domainOrder} from '@hentai-park/domain-model';
 import {stableContentUrl} from './content-model.js';
 import {registerReverseHistoryRoutes} from './reverse-history.js';
 import {SourceLogins,registerSourceLoginRoutes} from './source-login.js';
@@ -24,6 +24,7 @@ import { WebDaemon } from './daemon.js';
 import { AppDatabase, listedChapter } from './database.js';
 import { MediaProxy } from './media.js';
 import type { SourceCatalog } from './catalog.js';
+import {registerAuthorPlaylists} from './author-playlists.js';
 import { exportBackup, importBackup, previewBackupImport, preparePrivateBackup, encodeParkbak, normalizeIncomingBackup } from './backup.js';
 import { DiagnosticsLogger } from './diagnostics-log.js';
 export { DiagnosticsLogger } from './diagnostics-log.js';
@@ -275,7 +276,8 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
       const sid=sessions.id(request);
       return works.map(work=>{const src=String(work.source),id=String(work.workId??work.id),key=`${src}\0${id}`;return {...(catalog?catalog.presentWork(work,sid):{...work,cover:undefined}),unreadCount:unreadMap.get(key)??null,downloaded:downloadedSet.has(key)};});
     };
-    const isBlocked=(work:Row)=>isWorkBlocked(work,{blockedWords:readSetting('blockedWords'),blockedAuthors:readSetting('blockedAuthors'),blockedWorks:readSetting('blockedWorks'),hidePreviews:readSetting('hidePreviews'),blockedTagAliases:readSetting('blockedTagAliases'),blockPresets:readSetting('blockPresets'),blockedAuthorWorks:readSetting('blockedAuthorWorks')});
+    const blockPreferences=()=>({blockedWords:readSetting('blockedWords'),blockedAuthors:readSetting('blockedAuthors'),blockedWorks:readSetting('blockedWorks'),hidePreviews:readSetting('hidePreviews'),blockedTagAliases:readSetting('blockedTagAliases'),blockPresets:readSetting('blockPresets'),blockedAuthorWorks:readSetting('blockedAuthorWorks')});
+    const isBlocked=(work:Row)=>isWorkBlocked(work,blockPreferences());
     const visible=(items:Row[])=>items.map(item=>({...item,blocked:isBlocked(item)}));
     const catalog = options.catalog;if(catalog)app.addHook('onClose',()=>catalog.close());if(catalog?.webPlayers)registerWebPlayerRoutes(app,catalog.webPlayers,sessions);
     const validateSubscription=(source:string,dimension:string)=>{ensureSource(db,source);if(catalog){const manifest=catalog.manifest(source);if(!manifest.capabilities?.subscriptionUpdates)throw new HttpError(422,'UNSUPPORTED','Source does not support update subscriptions','source');if(!manifest.updateSubscriptions?.dimensions?.some(value=>value.key===dimension))throw bad('dimension is not declared by source');}}; catalog?.syncRegistry();
@@ -344,6 +346,7 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
     });
     app.get('/health', async (request,reply) => {db.db.prepare('SELECT 1').get();const worker=options.workerStatus?.()??'unknown';const ok=worker==='ready';if(!ok)reply.code(503);return {ok,requestId:request.id,database:'ready',worker};});
     app.register(async (router) => {
+        if(catalog)registerAuthorPlaylists(router,db.db,catalog,signal,readSetting,()=>{const prefs=blockPreferences();return row=>isWorkBlocked(row,prefs);});
         registerTranslationRoutes(router,db.db,signal);registerReverseHistoryRoutes(router,{db:db.db,incognito:()=>readSetting('incognito')===true,signal});
         registerDataRoutes(router,{daemon,db:db.db,downloadDir:options.downloadDir??join(dataDirectory,'downloads')});
         async function snapshotSourceSettings(){let settingsSnapshots:Record<string,{settings:Row;updatedAt:string}>|undefined;if(options.sourceOperations){settingsSnapshots={};for(const row of db.db.prepare('SELECT source,settings_json,updated_at FROM source_settings').all())settingsSnapshots[String(row.source)]={settings:JSON.parse(String(row.settings_json)),updatedAt:String(row.updated_at)};for(const row of db.db.prepare('SELECT source,account_json,updated_at FROM source_accounts').all()){const state=JSON.parse(String(row.account_json));if(state.settings&&(!settingsSnapshots[String(row.source)]||String(row.updated_at)>=settingsSnapshots[String(row.source)]!.updatedAt))settingsSnapshots[String(row.source)]={settings:state.settings,updatedAt:String(row.updated_at)};}for(const record of options.sourceOperations.host.registry.list()){const current=await options.sourceOperations.host.getSettings(record.source),pending=settingsSnapshots[record.source];if(!pending||current.version>0&&current.updatedAt>pending.updatedAt)settingsSnapshots[record.source]={settings:current.settings,updatedAt:current.updatedAt};}}return settingsSnapshots;}
@@ -470,7 +473,7 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
         const saveHistory = async (request: FastifyRequest, reply: FastifyReply) => {
             const params = request.params as Query;
             const body = bodyObject(request.body);
-            if (readSetting('incognito') === true) return {saved:false,reason:'INCOGNITO',requestId:request.id};
+            if (readSetting('incognito') === true || (body.authorEpoch!==undefined && body.authorEpoch!==String(readSetting('__authorPrivacyGeneration')??0))) return {saved:false,reason:'INCOGNITO',requestId:request.id};
             const source = sourceKey(params.source ?? body.source);
             const workId = stringValue(params.workId ?? body.workId, 'workId', 512);
             const work = ensureWork(db, source, workId);
@@ -676,6 +679,34 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
         router.post('/subscriptions/:id/check', async (request, reply) => {if(!catalog)throw unavailable('source host unavailable'); const id = stringValue((request.params as Query).id, 'id', 4096); const body = bodyObject(request.body, true); return idempotent(db, request, reply, 'subscriptions.check', body, { id }, () => { const subscription=db.db.prepare('SELECT enabled FROM subscriptions WHERE subscription_id=? AND deleted_at IS NULL').get(id);if(!subscription)throw notFound('Subscription not found');if(!subscription.enabled)throw conflict('Enable subscription before checking'); const now = new Date().toISOString(); db.db.prepare('UPDATE subscriptions SET next_due=?,updated_at=? WHERE subscription_id=?').run(now, now, id); appendEvent(db, 'subscription.updated', 'subscription', id, { subscriptionId: id }); return { subscriptionId: id, status: 'queued', requestId: request.id }; }, 202); });
         registerEvents(router, db, request=>sessions.valid(request),options.events);
         router.post('/events/read',async(request,reply)=>{const body=bodyObject(request.body),eventIds=body.eventIds;if(!Array.isArray(eventIds)||!eventIds.length||eventIds.length>500||eventIds.some(id=>typeof id!=='string'||!id||id.length>128))throw bad('eventIds is invalid');return idempotent(db,request,reply,'events.read',body,{eventIds},()=>{const unread=(eventIds as string[]).filter(id=>!db.db.prepare('SELECT 1 FROM event_read_states WHERE event_id=?').get(id));const result=markContentRead(db.db,eventIds as string[]),subscriptions=new Map<string,string[]>();for(const id of unread){const rows=db.db.prepare('SELECT subscription_id FROM subscription_events WHERE event_id=? UNION SELECT subscription_id FROM subscription_event_targets WHERE event_id=?').all(id,id);for(const row of rows){const key=String(row.subscription_id),ids=subscriptions.get(key)??[];ids.push(id);subscriptions.set(key,ids);}}for(const [subscriptionId,readEventIds]of subscriptions)appendEvent(db,'subscription.contentSeen','subscription',subscriptionId,{subscriptionId,readEventIds});return {...result,requestId:request.id};});});
+        router.post('/search/history/edit', async request => {
+          const {bucket,operation,word} = bodyObject(request.body);
+          if (!Array.isArray(bucket) || !(bucket.length===1 && bucket[0]==='all' ||
+            bucket.length===2 && typeof bucket[1]==='string' && (bucket[0]==='domain' && domainOrder.includes(bucket[1]) ||
+              bucket[0]==='source' && /^[A-Za-z0-9_-]{1,128}$/.test(bucket[1])))) throw bad('Invalid search history scope');
+          if (operation!=='remember' && operation!=='remove' && operation!=='clear') throw bad('Invalid search history edit');
+          const term = operation==='clear' ? '' : stringValue(word,'word',1024).trim();
+          if (operation!=='clear' && !term) throw bad('Empty search term');
+          db.db.exec('BEGIN IMMEDIATE');
+          try {
+            // Re-read the current mode and all buckets at write time. Two clients editing different buckets cannot clobber each other.
+            if (readSetting('incognito')===true) { db.db.exec('COMMIT'); return {saved:false,requestId:request.id}; }
+            const legacy=readSetting('searchHistory'), buckets=keywordHistoryBuckets(readSetting('searchHistories'),legacy);
+            const key=JSON.stringify(bucket), prev=buckets[key]??[];
+            const next=operation==='clear'?[]:operation==='remove'?prev.filter(x=>x!==term):[term,...prev.filter(x=>x!==term)].slice(0,30);
+            if (JSON.stringify(next)!==JSON.stringify(prev) || Array.isArray(legacy) && legacy.length) {
+              if (next.length) buckets[key]=next; else delete buckets[key];
+              if (Object.keys(buckets).length>1000 || Buffer.byteLength(JSON.stringify(buckets))>240000) throw bad('Search history is too large');
+              const now=new Date().toISOString(),version=Number(readSetting('__version')??0)+1;
+              const save=db.db.prepare('INSERT INTO app_settings(key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at');
+              save.run('searchHistories',JSON.stringify(buckets),now);
+              db.db.prepare("DELETE FROM app_settings WHERE key='searchHistory'").run();
+              save.run('__version',JSON.stringify(version),now);
+              appendEvent(db,'account.updated','account','app',{keys:['searchHistories','searchHistory'],version});
+            }
+            db.db.exec('COMMIT'); return {saved:true,requestId:request.id};
+          } catch (error) { db.db.exec('ROLLBACK'); throw error; }
+        });
         const readMergedSettings = (): Row => {
           const rows = db.db.prepare("SELECT key,value_json FROM app_settings WHERE substr(key,1,2)<>'__' ORDER BY key").all() as unknown as Row[];
           const merged: Row = { ...preferenceDefaults };

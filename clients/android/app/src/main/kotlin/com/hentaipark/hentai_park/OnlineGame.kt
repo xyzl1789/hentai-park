@@ -187,17 +187,19 @@ private fun GameBrowser(source:String,game:OnlineGame,prefs:ReaderPreferences,le
         lifecycle.addObserver(observer)
         onDispose{lifecycle.removeObserver(observer);keys.release()}
     }
+    LaunchedEffect(prefs.proxy) { withContext(Dispatchers.IO) { WebViewProxy.apply(prefs.proxy) } }
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).safeDrawingPadding()){
         AndroidView(modifier=Modifier.fillMaxSize(),factory={ctx->
             WebView(ctx).apply{
                 val browser=this
                 WebViewCompat.setProfile(this,game.profileName())
+                installChallengeInput(this)
                 settings.apply{
                     javaScriptEnabled=true;domStorageEnabled=true;allowContentAccess=false;allowFileAccess=false
                     mixedContentMode=WebSettings.MIXED_CONTENT_NEVER_ALLOW;setSupportMultipleWindows(true)
                     javaScriptCanOpenWindowsAutomatically=false
                 }
-                CookieManager.getInstance().setAcceptThirdPartyCookies(this,false)
+                WebViewCompat.getProfile(this).cookieManager.setAcceptThirdPartyCookies(this,false)
                 setDownloadListener{_,_,_,_,_->}
                 webChromeClient=object:WebChromeClient(){
                     override fun onPermissionRequest(request:PermissionRequest)=request.deny()
@@ -205,18 +207,18 @@ private fun GameBrowser(source:String,game:OnlineGame,prefs:ReaderPreferences,le
                 }
                 webViewClient=object:WebViewClient(){
                     override fun shouldOverrideUrlLoading(view:WebView,req:WebResourceRequest)=
-                        !(req.url.toString()=="about:blank" && !req.isForMainFrame || game.allowsDocument(req.url.toString()))
+                        !(req.url.toString()=="about:blank" && !req.isForMainFrame || (!req.isForMainFrame && isCloudflareChallengeResource(req.url.toString())) || game.allowsDocument(req.url.toString()))
                     override fun shouldInterceptRequest(view:WebView,req:WebResourceRequest):WebResourceResponse?{
                         val url=req.url.toString()
                         if(flash!=null && req.isForMainFrame && url==initial)
                             return WebResourceResponse("text/html","UTF-8",ByteArrayInputStream(flash))
                         val frame=req.isForMainFrame || req.requestHeaders.any{(k,v)->k.equals("Sec-Fetch-Dest",true) && v in setOf("iframe","frame","embed","object")}
-                        val allowed=try{if(frame)game.allowsDocument(url) else game.allowsResource(url)}
+                        val allowed=try{if(!req.isForMainFrame && isCloudflareChallengeResource(url)) true else if(frame)game.allowsDocument(url) else game.allowsResource(url)}
                             catch(_:IllegalStateException){false}
                         return if(allowed)null else WebResourceResponse("text/plain","UTF-8",403,"Blocked",emptyMap(),ByteArrayInputStream(byteArrayOf()))
                     }
                     override fun onPageStarted(view:WebView,url:String,icon:Bitmap?){ready=false;keys.release();if(!game.allowsDocument(url)){view.stopLoading();failed()}}
-                    override fun onPageFinished(view:WebView,url:String){ready=view==keys.view && view.url==url && game.allowsDocument(url)}
+                    override fun onPageFinished(view:WebView,url:String){ready=view==keys.view && view.url==url && game.allowsDocument(url); if(ready) observeChallengeInput(view,url){view==keys.view && game.allowsDocument(url)}}
                     override fun onReceivedError(view:WebView,request:WebResourceRequest,error:WebResourceError){if(request.isForMainFrame)failed()}
                     override fun onRenderProcessGone(view:WebView,detail:RenderProcessGoneDetail):Boolean{failed();return true}
                 }

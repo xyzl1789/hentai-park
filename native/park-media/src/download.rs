@@ -541,11 +541,26 @@ pub async fn save(
     selection: Option<&Value>,
     cancel: &CancellationToken,
 ) -> Result<PathBuf> {
+    save_with_browser(transport, session, line, dir, name, playlist, selection, "", None, cancel).await
+}
+
+pub async fn save_with_browser(
+    transport: Arc<Transport>,
+    session: Session,
+    line: VideoSource,
+    dir: &Path,
+    name: &str,
+    playlist: bool,
+    selection: Option<&Value>,
+    source: &str,
+    browser: Option<Arc<dyn crate::BrowserFetcher>>,
+    cancel: &CancellationToken,
+) -> Result<PathBuf> {
     if !line.hls {
         return direct_file(&transport, &session, &line, dir, name, cancel, false, selection,None).await;
     }
     file(dir, name)?;
-    let client = HlsClient::new(transport, session, line)?;
+    let client = HlsClient::new_with_browser(transport, session, line, source.to_owned(), browser)?;
     if let Some(audio) = client.audio_url() {
         let folder = format!("{name}.part.tracks");
         let tracks = subdirectory(dir, &folder)?;

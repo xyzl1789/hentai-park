@@ -17,12 +17,16 @@ private struct TavernTarget: Identifiable {
     @State private var failed = false
     @State private var revision = 0
     @State private var target: TavernTarget?
+    @State private var sessions = false
+    @State private var serviceSettings = false
 
     var body: some View {
         VStack(alignment: .leading) {
             HStack {
                 Button(tr("返回"), action: back)
                 Spacer()
+                Button(tr("会话")) { sessions = true }.accessibilityIdentifier("tavern-sessions")
+                Button(tr("AI 服务设置")) {serviceSettings=true}.accessibilityIdentifier("tavern-service-settings")
                 Menu(tr("新建")) {
                     ForEach(["character", "lorebook"], id: \.self) { kind in
                         Button(tr(kind == "character" ? "角色卡" : "世界书")) {
@@ -53,6 +57,10 @@ private struct TavernTarget: Identifiable {
         .sheet(item: $target, onDismiss: { revision += 1 }) { selected in
             TavernEditorSheet(session: session, target: selected, incognito: incognito, tr: tr,
                               close: { target = nil }).id(selected.id + String(incognito))
+        }
+        .sheet(isPresented:$serviceSettings) {TavernServicePage(session:session,library:InstalledSources.library,tr:tr)}
+        .sheet(isPresented: $sessions, onDismiss: { revision += 1 }) {
+            TavernSessionsPage(session:session,incognito:incognito,tr:tr,close:{ sessions=false }).id(incognito)
         }
     }
 }
@@ -91,11 +99,18 @@ private struct TavernTarget: Identifiable {
     }
 
     func remove(path: [String]) {
+        // 本地编辑仍完全独立于任何服务请求。
         do { content = try removeTavernField(content: content, path: path); schedule() }
         catch { failure = "保存失败，请重试" }
     }
 
+    func applyGenerated(_ text:String,path:[String],baseline:String)->Bool {
+        do {content=try ProgressSession.applyingTavernField(text,path:path,original:baseline,current:content);failure=nil;schedule();return true}
+        catch {failure="保存失败，请重试";return false}
+    }
+    func adopt(_ value:String){content=value;failure=nil;schedule()}
     private func schedule() {
+        // 只将使用者明确采纳的内容加入原有草稿写入序列。
         guard worker == nil, !incognito, previewBase == nil, written != content else { return }
         pending = true
         worker = Task {
@@ -166,6 +181,15 @@ private struct TavernTarget: Identifiable {
     @State private var discard = false
     @State private var versions: [TavernTextRevision]?
     @State private var selectedRevision: Int?
+    private struct FieldTarget:Identifiable {
+        let id=UUID()
+        let path:[String],value:String,baseline:String
+    }
+    @State private var fieldTarget:FieldTarget?
+    @State private var proposal:FieldTarget?
+    private func rewrite(_ path:[String],_ value:String){
+        fieldTarget=FieldTarget(path:prefix+path,value:value,baseline:draft.content)
+    }
 
     private var card: Bool { draft.target.kind == "character" }
     private var root: [String: Any] {
@@ -201,6 +225,7 @@ private struct TavernTarget: Identifiable {
         NavigationView {
             Form {
                 if let error = draft.failure { Text(tr(error)).foregroundColor(.red) }
+                Button(tr("AI 创作酒馆资源")) {proposal=FieldTarget(path:[],value:"",baseline:draft.content)}
                 if draft.recovered && draft.previewBase == nil {
                     Section {
                         Text(tr("已恢复编辑草稿"))
@@ -210,6 +235,7 @@ private struct TavernTarget: Identifiable {
                 TextField(tr("名称"), text: bound(fields["name"] as? String ?? "", ["name"])).accessibilityIdentifier("tavern-name")
                 if card {
                     TextField(tr("描述"), text: bound(fields["description"] as? String ?? "", ["description"])).accessibilityIdentifier("tavern-description")
+                    Button(tr("AI 创作")){rewrite(["description"],fields["description"] as? String ?? "")}
                     TextField(tr("开场白"), text: bound(fields["first_mes"] as? String ?? "", ["first_mes"])).accessibilityIdentifier("tavern-greeting")
                     Section(tr("其他开场白")) {
                         let greetings = fields["alternate_greetings"] as? [String] ?? []
@@ -232,6 +258,7 @@ private struct TavernTarget: Identifiable {
                     Section(tr("世界书词条")) {
                         ForEach(entries, id: \.0) { key, entry in
                             TextField(tr("世界书词条"), text: bound(entry["content"] as? String ?? "", ["entries",key,"content"])).accessibilityIdentifier("tavern-entry-" + key)
+                            Button(tr("AI 创作")){rewrite(["entries",key,"content"],entry["content"] as? String ?? "")}
                             Button(tr("移除"), role: .destructive) { draft.remove(path: prefix + ["entries",key]) }
                         }
                         Button(tr("新世界书词条")) {
@@ -275,6 +302,19 @@ private struct TavernTarget: Identifiable {
         .navigationViewStyle(.stack)
         #endif
         .interactiveDismissDisabled(busy || draft.pending || draft.previewBase != nil || draft.failure != nil)
+        .sheet(item:$fieldTarget){ target in
+            TavernFieldPanel(session:draft.session,original:target.value,tr:tr){ generated in
+                draft.applyGenerated(generated,path:target.path,baseline:target.baseline)
+            }
+        }
+        .sheet(item:$proposal){snapshot in
+            TavernProposalPanel(session:draft.session,kind:draft.target.kind,original:snapshot.baseline,tr:tr){result,omitted in
+                do {
+                    let accepted=try result.apply(omitting:omitted,current:draft.content)
+                    draft.adopt(accepted);return true
+                }catch{draft.failure="保存失败，请重试";return false}
+            }
+        }
         .alert(tr("丢弃编辑草稿？"), isPresented: $discard) {
             Button(tr("取消"), role: .cancel) {}
             Button(tr("删除"), role: .destructive) { action {

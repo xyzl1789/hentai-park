@@ -10,6 +10,7 @@ type Result<T> = std::result::Result<T, StorageError>;
 #[derive(uniffi::Object, Default)]
 pub struct Request {
     pub(crate) cancelled: CancellationToken,
+    pub(crate) playback_page: std::sync::Mutex<Option<crate::source_service::PlaybackConfirmation>>,
 }
 
 #[uniffi::export]
@@ -20,6 +21,9 @@ impl Request {
     }
     pub fn cancel(&self) {
         self.cancelled.cancel();
+    }
+    pub fn take_playback_confirmation(&self) -> Option<crate::source_service::PlaybackConfirmation> {
+        self.playback_page.lock().ok()?.take()
     }
 }
 
@@ -48,6 +52,16 @@ impl ProgressStore {
     }
 }
 
+fn map_desktop_error(error: park_storage::desktop::Error) -> StorageError {
+    match error {
+        park_storage::desktop::Error::Version => StorageError::UnsupportedSchema,
+        park_storage::desktop::Error::Database(e) => e.into(),
+        park_storage::desktop::Error::Missing => StorageError::MissingDatabase,
+        park_storage::desktop::Error::Invalid => StorageError::CorruptDatabase,
+        park_storage::desktop::Error::Io => StorageError::IoFailure,
+    }
+}
+
 #[uniffi::export]
 impl ProgressStore {
     #[uniffi::constructor]
@@ -60,13 +74,7 @@ impl ProgressStore {
             .to_owned();
         std::fs::create_dir_all(&root).map_err(|_| StorageError::IoFailure)?;
         let _gate = park_storage::recovery::gate(&root, true)?;
-        let db = park_storage::desktop::open(path).map_err(|e| match e {
-            park_storage::desktop::Error::Version => StorageError::UnsupportedSchema,
-            park_storage::desktop::Error::Database(e) => e.into(),
-            park_storage::desktop::Error::Missing => StorageError::MissingDatabase,
-            park_storage::desktop::Error::Invalid => StorageError::CorruptDatabase,
-            park_storage::desktop::Error::Io => StorageError::IoFailure,
-        })?;
+        let db = park_storage::desktop::open(path).map_err(map_desktop_error)?;
         Self::from_root(root, db, None)
     }
 
@@ -154,8 +162,9 @@ impl ProgressStore {
         if !path.try_exists().map_err(|_| StorageError::IoFailure)? {
             return Err(StorageError::MissingDatabase);
         }
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let _gate = park_storage::recovery::gate(&root, true)?;
+        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        park_storage::desktop::upgrade(&mut db).map_err(map_desktop_error)?;
         Self::from_root(root, db, browser)
     }
     fn from_root(

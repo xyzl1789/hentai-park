@@ -12,8 +12,8 @@ La versión en chino simplificado de este documento es la de referencia. Las reg
 
 ### Entorno
 
-- Los plugins se ejecutan en un WebView sin interfaz dentro de la app, con JS moderno y `DOMParser`. La capa nativa aporta criptografía, cookies y HTTP nativo; el HTTP nativo no tiene restricciones CORS, mientras que la red del navegador y los medios siguen sus propias reglas, descritas más abajo.
-- El entorno de un plugin arranca la primera vez que se usa el sitio y se libera tras unos 5 minutos de inactividad o cuando hay más de 6 en marcha. Los manifests se guardan en caché por «SHA-256 del script + versión del entorno», así que abrir la app no ejecuta plugins. No supongas que un plugin está en marcha nada más arrancar la app.
+- Los plugins se ejecutan en su propio motor JS dentro de la app (QuickJS integrado en el núcleo en Android y Apple, QuickJS en un subproceso del servidor en Web, un WebView2 sin interfaz en Windows), con JS moderno y `DOMParser`. La capa nativa aporta criptografía, cookies y HTTP nativo; el HTTP nativo no tiene restricciones CORS, mientras que la red del navegador y los medios siguen sus propias reglas, descritas más abajo.
+- El entorno de ejecución se inicia y se libera según sea necesario. No des por hecho que el script se ejecuta al iniciar la aplicación ni que las variables globales se conservan entre llamadas.
 - El mismo entorno ([`assets/runtime/park_runtime.js`](../../../assets/runtime/park_runtime.js)) funciona en Node, de modo que puedes probar contra sitios reales mientras desarrollas. El host de Node es una herramienta de desarrollo, no un entorno aislado para scripts no fiables.
 
 ### Un plugin mínimo
@@ -163,6 +163,8 @@ Las fuentes que permiten acceso anónimo pero requieren iniciar sesión para las
 
 El cliente reserva `siteUserAgent`, `siteRequestHeaders` y `siteCookieImport`. Los complementos no declaran estos ajustes ni pueden leerlos mediante `this.config`.
 
+En Android, las solicitudes del navegador aplican las cabeceras personalizadas compatibles y rechazan las redirecciones automáticas para evitar filtrarlas a otros orígenes. Las cabeceras prohibidas por el navegador producen un error de configuración. Las ventanas del sitio solo las añaden a la navegación inicial y bloquean las redirecciones a otro host cuando hay cabeceras personalizadas.
+
 `feeds[].options`, `searchFilters` y `settings` comparten formato:
 
 ```js
@@ -268,7 +270,7 @@ media: { mode: 'native', scope: 'session', origin: 'https://example.com' },
 
 ### Aislamiento y seguridad
 
-- Cada plugin se ejecuta en su **propio** entorno JS (su propio WebView sin interfaz), así que no ve las variables globales de los demás; el puente nativo sabe qué entorno lo llama, por lo que un script no puede hacerse pasar por otro plugin.
+- Cada plugin se ejecuta en su **propio** entorno JS (su propio motor QuickJS en Android, Apple y Web; su propio WebView2 sin interfaz en Windows), así que no ve las variables globales de los demás; el puente nativo sabe qué entorno lo llama, por lo que un script no puede hacerse pasar por otro plugin.
 - Cada plugin tiene su **propio almacén de cookies**: sus solicitudes solo llevan y guardan sus cookies.
 - Las cookies Secure nunca se envían por HTTP. Abrir páginas de verificación e importar cookies del navegador se comprueba contra los `domains` del plugin instalado, conservando los atributos de seguridad y la caducidad disponibles. Borrar las cookies de un sitio o desinstalarlo también cierra su sesión del navegador y borra sus cookies del navegador; esas cookies las comparte el sistema, así que los plugins que declaren el mismo sitio se ven afectados por esa limpieza.
 - `domains` declara a qué sitios pertenece un plugin (dominios registrables, con subdominios). Solo las cookies de esos sitios se sincronizan con el navegador integrado (compartido por la verificación de Cloudflare y el inicio de sesión web), y `network.origin` en modo navegador debe pertenecer a ellos. Si falta, se deduce de `homepage`, `network.origin` y `account.cookieUrl/loginUrl`.
@@ -445,6 +447,8 @@ async textChapter(id, chapterId) {
 ### Juegos en línea: `onlineGame`
 
 Los plugins de juegos en línea declaran `type: 'game', category: 'onlineGame'` y las obras usan `mediaKind: 'game'`. Al jugar, `onlineGame(workId)` devuelve `{kind: 'html', url, storageId?}`; para Flash devuelve `{kind: 'flash', url, player, storageId?}` con un SWF y un script Ruffle del mismo host. Las URL deben ser HTTPS en el puerto 443 y no contener credenciales. `storageId` es la identidad estable del juego en el sitio; si se omite se usa workId y no debe incluir credenciales.
+
+En Web, la lista opcional `resourceDomains` admite hasta 32 dominios para los subrecursos del juego. Los permisos de navegación vigentes se siguen aplicando al documento principal y a los iframes.
 
 
 ### Juegos: `gameResources` / `resolveGameResource`

@@ -32,10 +32,17 @@ internal sealed class DictionarySettings : ContentControl
     private static readonly Lazy<Dictionary<(string Site,string Lang),string>> BundledFiles = new(() =>
     {
         var directory = Path.Combine(AppPaths.AssetsRoot,"tag_translations");
-        return Directory.EnumerateFiles(directory,"*.json",SearchOption.AllDirectories)
-            .Select(path => (path, parts: Path.GetRelativePath(directory,path).Split(Path.DirectorySeparatorChar)))
-            .Where(entry => entry.parts.Length == 2)
-            .ToDictionary(entry => (entry.parts[0],Path.GetFileNameWithoutExtension(entry.parts[1])),entry => entry.path);
+        var result=new Dictionary<(string,string),string>();
+        var options=new EnumerationOptions {IgnoreInaccessible=true,AttributesToSkip=FileAttributes.ReparsePoint};
+        try {
+            if(!Directory.Exists(directory))return result;
+            foreach(var siteDir in Directory.EnumerateDirectories(directory,"*",options))
+                foreach(var file in Directory.EnumerateFiles(siteDir,"*.json",options))
+                    result[(Path.GetFileName(siteDir),Path.GetFileNameWithoutExtension(file))]=file;
+        }
+        catch(IOException){ }
+        catch(UnauthorizedAccessException){ }
+        return result;
     });
     internal static bool Offered(string site,string locale) =>
         BundledFiles.Value.ContainsKey((site,locale)) || lastIndex.ContainsKey((site,locale));

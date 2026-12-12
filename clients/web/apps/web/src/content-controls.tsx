@@ -45,18 +45,18 @@ function WorkAuthors({work,source,navigate}:{work:Row;source:string;navigate?:(h
  if(!authors.length && !spec)return null;
  const link=typeof spec?.url==='string'?spec.url:undefined;
  const names=authors.length?authors:[t(link?'浏览作者主页':'浏览作者作品')];
- async function follow(address:string){
+ async function follow(address:string,author:string){
    current.current?.abort();const controller=new AbortController();current.current=controller;
    setBusy(true);setError('');
    try{
-     const href=await resolveContentAddress(source,address,controller.signal);
+     let href=await resolveContentAddress(source,address,controller.signal);if(href.startsWith('/source/') && new URL(href,location.origin).searchParams.get('authorQueue')==='1')href+='&author='+encodeURIComponent(author);
      if(controller.signal.aborted)return;
      if(href.startsWith('/')&&navigate)navigate(href);else window.location.assign(href);
    }catch(reason){if(!controller.signal.aborted)setError(errorText(reason));}
    finally{if(current.current===controller&&!controller.signal.aborted)setBusy(false);}
  }
  return <div className="tag-row"><span>{t("作者")}</span>{names.map(name=>{
-   if(link)return <button type="button" key={name} className="chip" disabled={busy} onClick={()=>void follow(link)}>{name}</button>;
+   if(link)return <button type="button" key={name} className="chip" disabled={busy} onClick={()=>void follow(link,name)}>{name}</button>;
    const params=new URLSearchParams({source,q:String(spec?.keyword??name),scope:'all'});
    if(spec?.filters)params.set('filters',JSON.stringify(spec.filters));
    const href='/search?'+params;

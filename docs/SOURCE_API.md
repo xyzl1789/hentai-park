@@ -12,8 +12,8 @@ HentaiPark 的每个站点都是一个独立的 JavaScript 插件。应用在运
 
 ### 运行环境
 
-- 插件运行在应用内的无界面 WebView 中，有完整的现代 JS 与 `DOMParser`。原生层提供加解密、Cookie 和原生 HTTP；原生 HTTP 没有 CORS 限制，浏览器网络和媒体请求遵循下文各自的规则。
-- 每个插件第一次被使用时才启动自己的运行时，空闲约 5 分钟或同时运行超过 6 个时回收。manifest 按“脚本 SHA-256 + 运行时版本”缓存，应用启动时不执行插件。不要依赖“应用一启动插件就在运行”。
+- 插件运行在应用内独立的 JS 引擎中（Android、Apple 为核心内嵌的 QuickJS，Web 为服务端子进程中的 QuickJS，Windows 为无界面 WebView2），有完整的现代 JS 与 `DOMParser`。原生层提供加解密、Cookie 和原生 HTTP；原生 HTTP 没有 CORS 限制，浏览器网络和媒体请求遵循下文各自的规则。
+- 宿主按需启动或回收运行时。插件不能假定应用启动时已执行脚本，也不能依赖全局变量在多次调用之间保留。
 - 同一份运行时（[`assets/runtime/park_runtime.js`](../assets/runtime/park_runtime.js)）也能在 Node 中运行，开发时可以直接对真实站点做冒烟测试。Node 宿主只用于开发，不是不受信任脚本的安全沙箱。
 
 ### 最小插件
@@ -197,6 +197,8 @@ return { browser: {
 
 站点设置中的 `siteUserAgent`、`siteRequestHeaders` 和 `siteCookieImport` 由客户端保留。插件无需声明这些字段，也不能通过 `this.config` 读取它们。
 
+Android 浏览器请求会应用支持的站点自定义请求头，并拒绝自动重定向，避免将请求头带到其他来源。浏览器禁止脚本设置的请求头会产生配置错误。站点窗口只在首次导航附加这些请求头，带自定义头的跨主机重定向会被阻止。
+
 `feeds[].options`、`searchFilters`、`settings` 使用同一种格式：
 
 ```js
@@ -308,7 +310,7 @@ media: { mode: 'native', origin: 'https://example.com', domains: ['media.example
 
 ### 隔离与安全
 
-- 每个插件运行在**独立的** JS 环境（各自一个无界面 WebView）中，彼此看不到全局对象；原生桥只认调用来自哪个环境，插件无法冒充其他插件。
+- 每个插件运行在**独立的** JS 环境（Android、Apple、Web 各自一个 QuickJS 引擎，Windows 各自一个无界面 WebView2）中，彼此看不到全局对象；原生桥只认调用来自哪个环境，插件无法冒充其他插件。
 - 每个插件有**独立的 Cookie 罐**：请求只会带上、也只会保存到自己的 Cookie。
 - Secure Cookie 不随 HTTP 请求发送。验证页打开与浏览器 Cookie 导入都按已安装插件的 `domains` 校验，导入保留可获取的安全属性与有效期。清除站点 Cookie 或卸载时，同时关闭对应浏览器会话并清理该站点的浏览器 Cookie；浏览器的站点 Cookie 由系统共享，因此声明同一站点的插件会受该站点清理的影响。
 - `domains` 声明插件所属站点（可注册域名，自动包含子域）。只有这些站点的 Cookie 会同步到内置浏览器（Cloudflare 验证与网页登录共用），浏览器模式的 `network.origin` 也必须属于它们。省略时从 `homepage`、`network.origin`、`account.cookieUrl/loginUrl` 推导。
@@ -521,6 +523,8 @@ async textChapter(id, chapterId) {
 ### 在线游戏: `onlineGame`
 
 在线游戏插件声明 `type: 'game', category: 'onlineGame'`，作品填写 `mediaKind: 'game'`。`onlineGame(workId)` 在用户开始游玩时返回 `{kind: 'html', url, storageId?, navigationDomains?}`；Flash 返回 `{kind: 'flash', url, player, storageId?}`，其中 `url` 为 SWF，`player` 为同主机 Ruffle 脚本。地址必须是无凭据的 HTTPS，使用 443 端口。`storageId` 是站点内稳定的作品标识，省略时使用 workId；不得包含凭据。
+
+Web 可通过可选的 `resourceDomains` 声明最多 32 个游戏子资源域名。该列表仅授权加载资源，主页面和 iframe 继续使用既有的导航权限。
 
 
 ### 游戏：`gameResources` / `resolveGameResource`

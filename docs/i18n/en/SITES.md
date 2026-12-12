@@ -35,8 +35,10 @@ In site settings, you can set the User-Agent and headers for HTTPS requests the 
 | Creator communities | Pixiv · Reddit · X / Twitter · myfans.jp · pixivFANBOX · Telegram |
 | Novels | Cool18 · Book18 · Canovel · 69story · Literotica · Lush Stories · StoriesOnline |
 | Tavern | Chub AI · Character Tavern · RisuRealm |
-| Game resources | KUN Galgame · GalgameX · 次元茶馆 |
+| Game resources | KUN Galgame · GalgameX · 次元茶馆 · Shuishi Games |
 | Online games | itch.io · Gamcore |
+
+Shuishi Games supports editor picks, resource updates, tag filters and game search. Resource links open the original download page, where users complete the math challenge and Turnstile (when enabled). The app does not resolve or store temporary file URLs.
 
 On Android, tap the creator on a Pornhub video to browse their full video list. Play all collects every page before playing in site order. Lists and progress are saved locally and can be resumed from the creator page or library.
 

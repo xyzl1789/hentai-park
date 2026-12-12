@@ -154,6 +154,19 @@ import SwiftUI
     }
 }
 
+enum HistoryVisible {
+    static func filter(_ works: [LibraryWork], source: String?, query: String) -> [LibraryWork] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return works.filter { (source == nil || $0.source == source) && (term.isEmpty || $0.title.localizedCaseInsensitiveContains(term)) }
+    }
+    static func all(_ ids: Set<LibraryWorkID>, selected: Set<LibraryWorkID>) -> Bool {
+        !ids.isEmpty && ids.isSubset(of: selected)
+    }
+    static func toggleAll(_ ids: Set<LibraryWorkID>, selected: Set<LibraryWorkID>) -> Set<LibraryWorkID> {
+        all(ids, selected: selected) ? [] : ids
+    }
+}
+
 @MainActor struct HistoryShelf: View {
     enum Scope: Hashable, Identifiable {
         case all, domain(String)
@@ -163,8 +176,10 @@ import SwiftUI
     let locale: String
     let incognito: Bool
     let tr: (String) -> String
+    let resume: (LibraryWork, String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var works = [LibraryWork]()
+    @State private var positions = [LibraryWorkID: HistoryPosition]()
     @State private var scope: Scope
     @State private var source: String?
     @State private var sourceDomains = [String: String]()
@@ -180,12 +195,14 @@ import SwiftUI
     @State private var confirming = false
     @State private var revision = 0
 
-    init(session: ProgressSession, locale: String, incognito: Bool, tr: @escaping (String) -> String, scope: Scope = .all) {
+    init(session: ProgressSession, locale: String, incognito: Bool, tr: @escaping (String) -> String,
+         scope: Scope = .all, resume: @escaping (LibraryWork, String) -> Void) {
         self.session = session
         self.locale = locale
         self.incognito = incognito
         self.tr = tr
         self._scope = State(initialValue: scope)
+        self.resume = resume
     }
 
     private func domain(_ work: LibraryWork) -> String? {
@@ -202,13 +219,11 @@ import SwiftUI
     }
 
     private var scoped: [LibraryWork] {
-        guard let source else { return domainWorks }
-        return domainWorks.filter { $0.source == source }
+        HistoryVisible.filter(domainWorks, source: source, query: "")
     }
 
     private var visible: [LibraryWork] {
-        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return scoped.filter { term.isEmpty || $0.title.localizedCaseInsensitiveContains(term) }
+        HistoryVisible.filter(domainWorks, source: source, query: query)
     }
 
     private func clearSelection() {
@@ -239,6 +254,11 @@ import SwiftUI
                         Text(tr("浏览历史")).font(.headline)
                         Spacer()
                         if selecting {
+                            let ids = Set(visible.map(\.libraryID))
+                            let complete = HistoryVisible.all(ids, selected: selected)
+                            Button(tr(complete ? "取消全选" : "全选")) {
+                                selected = HistoryVisible.toggleAll(ids, selected: selected)
+                            }.disabled(ids.isEmpty)
                             Button(tr("取消选择"), action: clearSelection)
                             Button(tr("删除"), role: .destructive) { propose(scoped.filter { selected.contains($0.libraryID) }) }
                                 .disabled(selected.isEmpty)
@@ -297,13 +317,14 @@ import SwiftUI
         .task(id: revision) {
             do {
                 let rows = try await session.libraryWorks().filter { $0.historyMs != nil }
+                let savedPositions = try await session.historyPositionsByWork()
                 let layout = try await session.historyGrid()
                 var domains = [String: String]()
                 if let library = InstalledSources.library, let sites = try? await session.installedSites(library) {
                     for site in sites { domains[site.key] = site.category }
                 }
                 try Task.checkCancellation()
-                sourceDomains = domains; works = rows; grid = layout; failed = false
+                sourceDomains = domains; works = rows; positions = savedPositions; grid = layout; failed = false
                 selected.formIntersection(rows.map(\.libraryID))
             } catch { if !Task.isCancelled { failed = true } }
             if !Task.isCancelled { loading = false }
@@ -325,21 +346,33 @@ import SwiftUI
     }
 
     private func row(_ work: LibraryWork) -> some View {
-        Button {
-            if selecting { mark(work) } else { target = work }
-        } label: {
-            HStack {
+        let chapter = ProgressSession.historyResumeChapter(work, positions[work.libraryID])
+        return HStack {
+            Button {
+                if selecting { mark(work) }
+                else if (grid || work.source == "tavern-session"), let chapter { resume(work, chapter) }
+                else { target = work }
+            } label: {
+              HStack {
                 if selecting { Image(systemName: selected.contains(work.libraryID) ? "checkmark.circle.fill" : "circle") }
                 VStack(alignment: .leading) {
                     Text(work.title)
                     Text(work.source).font(.caption).foregroundColor(.secondary)
                 }
                 Spacer()
-            }.contentShape(Rectangle())
+              }.contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(work.title))
+            .accessibilityAddTraits(selected.contains(work.libraryID) ? [.isSelected] : [])
+            if !grid && !selecting, let chapter {
+                Button { resume(work, chapter) } label: { Image(systemName: "play.circle") }
+                    .buttonStyle(.borderless).accessibilityLabel(Text(tr("继续")))
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(Text(work.title))
-        .accessibilityAddTraits(selected.contains(work.libraryID) ? [.isSelected] : [])
-        .contextMenu { Button(tr("批量选择")) { mark(work) } }
+        .contextMenu {
+            Button(tr("批量选择")) { mark(work) }
+            if !selecting && work.source != "tavern-session" { Button(tr("详情")) { target = work } }
+        }
     }
 }

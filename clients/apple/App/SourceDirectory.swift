@@ -88,7 +88,7 @@ enum InstalledSources {
 
   var body: some View {
     if managing, let library = InstalledSources.library {
-      SiteOrderView(session: session, library: library, tr: tr) {
+      SiteOrderView(session: session, library: library, locale: locale, tr: tr) {
         managing = false
         retry += 1
       }
@@ -177,6 +177,7 @@ enum InstalledSources {
           TextField(tr(domain == "jav" ? "搜索番号、作品名或演员" : "搜索作品名、标签或作者"), text: $input).onSubmit(submit)
             .accessibilityIdentifier("reference-keyword")
           Button(tr("搜索"), action: submit)
+          if !input.isEmpty {Button(tr("清空")){input=""}}
         }
         List(sites) { site in Button(site.name ?? site.key) { source = site } }
       }.padding()
@@ -194,6 +195,9 @@ enum InstalledSources {
   let library: SourceLibrary
   let site: InstalledSite
   let id: String
+  let locale:String
+  let incognito:Bool
+  let domain:String?
   let tr: (String) -> String
   let back: () -> Void
   @StateObject private var prompt = SitePrompt()
@@ -206,8 +210,9 @@ enum InstalledSources {
       Button(tr("返回"), action: back)
       if let reference {
         Text(reference.title).font(.headline)
-        if let code = reference.code { Text(code) }
+        ReferenceCodeActions(session:session,code:reference.code,domain:domain,locale:locale,incognito:incognito,tr:tr)
         if let description = reference.description { Text(description) }
+        ReferenceResources(session:session,library:library,site:site,item:reference,tr:tr).id([site.key,reference.id])
       } else if let failure {
         Text(tr(failure)); Button(tr("重试")) { attempt += 1 }
       } else { ProgressView() }
@@ -224,13 +229,172 @@ enum InstalledSources {
   }
 }
 
+@MainActor struct ReferenceCodeActions:View {
+  let session:ProgressSession
+  let code:String?
+  let domain:String?
+  let locale:String
+  let incognito:Bool
+  let tr:(String)->String
+  @State private var searching=false
+  @State private var copied=false
+  var body:some View {
+    if let code=code?.trimmingCharacters(in:.whitespacesAndNewlines),!code.isEmpty {
+      Text(code).textSelection(.enabled)
+      Button(tr(copied ? "已复制":"复制编号")){
+        #if os(iOS)
+        UIPasteboard.general.string=code
+        #elseif os(macOS)
+        NSPasteboard.general.clearContents();NSPasteboard.general.setString(code,forType:.string)
+        #endif
+        copied=true
+      }.accessibilityIdentifier("reference-copy-code")
+      Button(tr("跨站查找版本")){searching=true}.accessibilityIdentifier("reference-find-code")
+        .sheet(isPresented:$searching){
+          AggregateSearchPage(session:session,locale:locale,incognito:incognito,tr:tr,back:{searching=false},initialKeyword:code,category:domain,metadataOnly:false)
+        }
+    }
+  }
+}
+
+@MainActor struct ReferenceResources:View {
+  let session:ProgressSession
+  let library:SourceLibrary
+  let site:InstalledSite
+  let item:ChartReference
+  let tr:(String)->String
+  @Environment(\.openURL) private var openURL
+  @State private var expanded=false
+  @State private var attempt=0
+  @State private var rows:[ChartReferenceMagnet]?
+  @State private var failure:String?
+  @State private var notice:String?
+  @State private var copied:String?
+  @State private var image:Selection?
+  @StateObject private var prompt=SitePrompt()
+  private struct Selection:Identifiable { let id:Int }
+
+  var body:some View {
+    Group {
+      if let url=item.originalURL {
+        Button(tr("打开原站")){
+          notice=nil
+          openURL(url){ok in if !ok {notice="无法打开原站，请稍后重试"}}
+        }.accessibilityIdentifier("reference-open-original")
+      }
+      if !item.imageURLs.isEmpty {
+        DisclosureGroup(tr("预览图")){
+          ForEach(item.imageURLs.indices,id:\.self){idx in
+            Button(tr("预览图 {index}").replacingOccurrences(of:"{index}",with:String(idx+1))) {image=Selection(id:idx)}
+          }
+        }.sheet(item:$image){selection in
+          ReferencePhoto(session:session,library:library,site:site.key,urls:item.imageURLs,start:selection.id,tr:tr,close:{image=nil})
+        }
+      }
+      if site.metadataMagnets {
+        DisclosureGroup(tr("磁链资源"),isExpanded:$expanded){
+          if let failure {
+            Text(tr(failure))
+            Button(tr("重试")){self.failure=nil;attempt+=1}.accessibilityIdentifier("reference-retry-magnets")
+          } else if let rows {
+            if rows.isEmpty { Text(tr("暂无磁链资源")).foregroundStyle(.secondary) }
+            ForEach(rows){row in
+              VStack(alignment:.leading){
+                Text(row.name).font(.headline)
+                if !row.info.isEmpty { Text(row.info) }
+                if !row.tags.isEmpty { Text(row.tags.joined(separator:" · ")).foregroundStyle(.secondary) }
+                HStack {
+                  Button(tr(copied==row.id ? "已复制":"复制磁链")){
+                    #if os(macOS)
+                    NSPasteboard.general.clearContents();NSPasteboard.general.setString(row.url.absoluteString,forType:.string)
+                    #else
+                    UIPasteboard.general.string=row.url.absoluteString
+                    #endif
+                    notice=nil;copied=row.id
+                  }
+                  Button(tr("打开磁链")){notice=nil;openURL(row.url){ok in if !ok {notice="无法打开磁链，请安装支持磁链的应用或复制链接"}}}
+                }.buttonStyle(.borderless)
+              }
+            }
+          } else { ProgressView() }
+        }.task(id:expanded ? attempt : -1){
+          guard expanded,rows==nil else{return}
+          do{
+            let value=try await prompt.perform{try await session.referenceMagnets(library,site:site,referenceID:item.id,confirmation:$0)}
+            try Task.checkCancellation();rows=value;failure=nil
+          }catch{if !Task.isCancelled {failure=siteMessage(error)}}
+        }.siteConfirmation(prompt,tr:tr)
+      }
+      if let notice {Text(tr(notice)).foregroundStyle(.secondary)}
+    }
+  }
+}
+
+@MainActor private struct ReferencePhoto:View {
+  let session:ProgressSession
+  let library:SourceLibrary
+  let site:String
+  let urls:[URL]
+  let tr:(String)->String
+  let close:()->Void
+  @State private var index:Int
+  @State private var image:CGImage?
+  @State private var failed=false
+  @State private var attempt=0
+  @State private var zoom:CGFloat=1
+  @GestureState private var pinch:CGFloat=1
+  init(session:ProgressSession,library:SourceLibrary,site:String,urls:[URL],start:Int,tr:@escaping(String)->String,close:@escaping()->Void){
+    self.session=session;self.library=library;self.site=site;self.urls=urls;self.tr=tr;self.close=close;_index=State(initialValue:start)
+  }
+  var body:some View{
+    VStack{
+      HStack{
+        Button(tr("关闭"),action:close)
+        Spacer()
+        Button{move(-1)}label:{Image(systemName:"chevron.backward")}.accessibilityLabel(tr("上一页")).disabled(index==0)
+        Text("\(index+1) / \(urls.count)").monospacedDigit()
+        Button{move(1)}label:{Image(systemName:"chevron.forward")}.accessibilityLabel(tr("下一页")).disabled(index+1>=urls.count)
+      }.padding()
+      if let image {
+        GeometryReader { geo in
+          let fit=min(geo.size.width/CGFloat(image.width),geo.size.height/CGFloat(image.height))
+          let scale=max(1,min(6,zoom*pinch))
+          ScrollView([.horizontal,.vertical]){
+            Image(decorative:image,scale:1).resizable()
+              .frame(width:CGFloat(image.width)*fit*scale,height:CGFloat(image.height)*fit*scale)
+              .frame(minWidth:geo.size.width,minHeight:geo.size.height)
+              .simultaneousGesture(MagnificationGesture().updating($pinch){v,s,_ in s=v}.onEnded{zoom=max(1,min(6,zoom*$0))})
+              .onTapGesture(count:2){zoom=zoom>1 ? 1:2}
+          }
+        }
+      } else if failed {
+        Text(tr("图片加载失败"));Button(tr("重试")){failed=false;attempt+=1}
+      }else{ProgressView()}
+    }.task(id:[index,attempt]){
+      let requested=index
+      guard urls.indices.contains(requested) else{failed=true;return}
+      do{
+        let asset=try await session.siteImage(library,site:site,address:urls[requested].absoluteString)
+        let value=try await decodedPage(asset,maxSize:4096)
+        try Task.checkCancellation();guard index==requested else{return};image=value
+      }catch{if !Task.isCancelled && index==requested{failed=true}}
+    }
+  }
+  private func move(_ off:Int){
+    guard urls.indices.contains(index+off) else{return}
+    image=nil;failed=false;zoom=1;index+=off
+  }
+}
+
 @MainActor struct SiteOrderView: View {
   @EnvironmentObject private var displayOrder: SiteDisplayOrder
   let session: ProgressSession
   let library: SourceLibrary
+  let locale: String
   let tr: (String) -> String
   let back: () -> Void
   @State private var rows: [ProgressSession.ManagedSite] = []
+  @State private var editingSite: ProgressSession.ManagedSite?
   @State private var busy = false
   @State private var failed = false
   @State private var confirm = false
@@ -263,6 +427,9 @@ enum InstalledSources {
           }
           if !row.enabled { Text(tr("未启用")).font(.caption) }
           Spacer()
+          Button { editingSite = row } label: { Image(systemName: "gearshape") }
+            .accessibilityLabel(Text(tr("站点设置") + " " + row.name))
+            .accessibilityIdentifier("managed-options:" + row.id)
           Toggle(tr("启用"), isOn: Binding(get: { row.enabled }, set: { enabled in
             Task { await update {
               try await session.setSiteEnabled(library, key: row.id, enabled: enabled)
@@ -279,6 +446,10 @@ enum InstalledSources {
         }.buttonStyle(.borderless).disabled(measuring)
       }
     }.disabled(busy)
+    .sheet(item: $editingSite) { site in
+      SiteSettingsPage(session: session, library: library, managed: site, locale: locale, tr: tr)
+        .id(site.id)
+    }
     .sheet(isPresented: $categories) {
       CategoryOrderView(session: session, tr: tr) { categories = false }
     }
@@ -389,6 +560,14 @@ enum InstalledSources {
   }
 }
 
+enum SourceResultsMerge {
+  static func page<Item, ID: Hashable>(_ current: [Item], _ incoming: [Item], replace: Bool, id: (Item) -> ID) -> [Item] {
+    let base = replace ? [] : current
+    var seen = Set(base.map(id))
+    return base + incoming.filter { seen.insert(id($0)).inserted }
+  }
+}
+
 @MainActor struct SourceResults: View {
   let session: ProgressSession
   let library: SourceLibrary
@@ -405,6 +584,9 @@ enum InstalledSources {
   @State private var input = ""
   @State private var keyword = ""
   @State private var works: [SiteWork] = []
+  @State private var replacingResults = false
+  @State private var voiceForm = "all"
+  @State private var voiceLanguage = "all"
   @State private var selected: SiteWork?
   @State private var randomTarget: String?
   @State private var randomRequest: UUID?
@@ -422,6 +604,8 @@ enum InstalledSources {
   @State private var settingsChanged = false
   @State private var showLogin = false
   @State private var albumScope: Data?
+  @State private var showShorts = false
+  @State private var shortStart: String?
   @StateObject private var translationPage = TranslationPage()
   @State private var problem: String?
   @State private var attempt = 0
@@ -451,7 +635,7 @@ enum InstalledSources {
     Group {
       if let target = selected?.id ?? randomTarget {
         if referenceDomain != nil {
-          ReferenceDetailPage(session: session, library: library, site: site, id: target, tr: tr) {
+          ReferenceDetailPage(session: session, library: library, site: site, id: target, locale:locale, incognito:incognito, domain:referenceDomain, tr: tr) {
             selected = nil; randomTarget = nil
           }.id(target)
         } else { SiteDetails(
@@ -464,9 +648,17 @@ enum InstalledSources {
             Button(tr("返回"), action: close)
             Text(site.name ?? site.key).font(.headline)
             TranslationControls(page: translationPage, tr: tr)
+            Button { refreshResults() } label: { Image(systemName: "arrow.clockwise") }
+              .accessibilityLabel(Text(tr("刷新")))
+              .accessibilityIdentifier("site-results-refresh")
+              .disabled(loading || (keyword.isEmpty && !filterSearch && startingLink == nil && feed == nil))
             if catalog?.hasSettings == true { Button(tr("站点设置")) { showLogin = true } }
             if site.album, catalog != nil, startingLink == nil, searching || feed != nil {
               Button(tr("相册")) { openAlbum() }
+            }
+            if site.category == "shortvideo", site.nativeVideo, catalog != nil {
+              Button(tr("短视频模式")) { shortStart = nil; showShorts = true }
+                .accessibilityIdentifier("short-range")
             }
           }.padding(.horizontal)
           if (site.search == true || referenceDomain != nil && site.metadataSearch) && startingLink == nil {
@@ -516,9 +708,25 @@ enum InstalledSources {
           }
           if let randomError { Text(tr(randomError)).font(.caption) }
           List {
-            ForEach(works) { item in
+            let filterVoice=site.mediaType=="voice" && referenceDomain==nil && (searching || feed != nil)
+            if filterVoice{
+              Picker(tr("媒体类型"),selection:$voiceForm){
+                ForEach(["all","audioOnly","videoOnly","mixed","unknown"],id:\.self){key in Text(tr(["audioOnly":"纯音频","videoOnly":"带视频","mixed":"音画混合","unknown":"未标注"][key] ?? "全部")).tag(key)}
+              }.pickerStyle(.menu)
+              Picker(tr("语言"),selection:$voiceLanguage){
+                ForEach(["all","chineseSpoken","chineseSubtitled","foreignOriginal","unknown"],id:\.self){key in Text(tr(["chineseSpoken":"中文配音","chineseSubtitled":"中文字幕","foreignOriginal":"外语原版","unknown":"未标注"][key] ?? "全部")).tag(key)}
+              }.pickerStyle(.menu)
+            }
+            let visible=filterVoice ? works.filter{$0.matchesVoiceFilters(form:voiceForm,language:voiceLanguage)}:works
+            ForEach(visible) { item in
               let title = RemoteText(original: item.title, dictionary: nil, session: session, library: library, locale: locale, page: translationPage)
-              if (referenceDomain != nil ? site.metadataDetail : site.detail) { Button { selected = item } label: { title } } else { title }
+              if (referenceDomain != nil ? site.metadataDetail : site.detail) {
+                Button { selected = item } label: { title }.contextMenu {
+                  if site.category == "shortvideo", site.nativeVideo {
+                    Button(tr("短视频模式")) { shortStart = item.id; showShorts = true }
+                  }
+                }
+              } else { title }
             }
             if let problem {
               Text(tr(problem))
@@ -532,13 +740,14 @@ enum InstalledSources {
                 page += 1
                 attempt += 1
               }
-            } else if works.isEmpty {
+            } else if visible.isEmpty {
               Text(tr("暂无内容"))
             }
           }
         }
       }
     }
+    .onChange(of:scope){_ in voiceForm="all";voiceLanguage="all"}
     .task(id: attempt) {
       if delivered == attempt { return }
       loading = true
@@ -581,14 +790,24 @@ enum InstalledSources {
             common: try SiteCommonRule.validated(limits[scope] ?? [:], rules: commonRules), confirmation: ticket)
         }
         try Task.checkCancellation()
-        var seen = Set(works.map(\.id))
-        works.append(contentsOf: result.items.filter { seen.insert($0.id).inserted })
+        works = SourceResultsMerge.page(works, result.items, replace: replacingResults, id: \.id)
+        replacingResults = false
         cursor = result.cursor
         next = result.hasNext
         delivered = attempt
       } catch { if !Task.isCancelled { problem = siteMessage(error) } }
       if !Task.isCancelled { loading = false }
     }.siteConfirmation(prompt, tr: tr)
+    .sheet(isPresented: $showShorts) {
+      ShortVideoSequence(session: session, library: library, site: site, initialID: shortStart,
+        incognito: incognito, tr: tr, close: { showShorts = false }) { page, cursor, reveal, ticket in
+          try await session.sitePage(library, site: site, keyword: keyword, page: page, cursor: cursor, feedKey: feed,
+            values: filters[scope] ?? SiteBrowseOptions.defaults(definitions), filterSearch: filterSearch,
+            link: startingLink, referenceDomain: referenceDomain,
+            common: try SiteCommonRule.validated(limits[scope] ?? [:], rules: commonRules),
+            confirmation: ticket, revealBlocked: reveal)
+        }
+    }
     .sheet(isPresented: $showFilters) {
       if let catalog {
         PluginFilterForm(localize: catalog.localized, definitions: definitions,
@@ -648,6 +867,17 @@ enum InstalledSources {
 
   private func restartResults() {
     works = []
+    replacingResults = false
+    requestFirstPage()
+  }
+
+  private func refreshResults() {
+    // Keep the last successful page visible until the replacement succeeds.
+    replacingResults = true
+    requestFirstPage()
+  }
+
+  private func requestFirstPage() {
     cursor = nil
     next = false
     page = 1
@@ -759,7 +989,7 @@ private struct FavoriteFolderSelection: View {
 }
 
 private enum DetailDestination: Hashable, Identifiable {
-  case author(String)
+  case author(String, String)
   case search(DetailSearchTag)
   case editions(String)
   case similar(source: String, id: String, title: String)
@@ -900,7 +1130,7 @@ private enum DetailDestination: Hashable, Identifiable {
     DetailTagRow(session: session, library: library, site: site, tag: tag, locale: locale,
       localText: dictionary?.translation(name: tag.name, namespace: tag.namespace), tr: tr, translationPage: translationPage,
       isAuthor: isAuthor, canOpen: link != nil || site.search == true) {
-        if let link { destination = .author(link) } else { searchDetail(tag) }
+        if let link { destination = .author(link, tag.name) } else { searchDetail(tag) }
       }
   }
 
@@ -1126,9 +1356,9 @@ private enum DetailDestination: Hashable, Identifiable {
       case .category(let folders):
         FavoriteFolderSelection(folders: folders, saving: saving, failed: saveFailed, tr: tr,
           cancel: { destination = nil }, save: { changeFavorite(to: true, checkSimilar: false, categories: $0) })
-      case .author(let link):
+      case .author(let link, let label):
         AnyView(ContentLinkDestination(session: session, library: library, site: site, address: link, locale: locale,
-          incognito: incognito, tr: tr, close: { destination = nil }))
+          incognito: incognito, tr: tr, authorLabel: label, close: { destination = nil }))
       case .search(let tag):
         AnyView(SourceResults(session: session, library: library, site: site, locale: locale, incognito: incognito,
           tr: tr, startingTag: tag, close: { destination = nil }))
@@ -1370,6 +1600,7 @@ private enum DetailDestination: Hashable, Identifiable {
   let locale: String
   let incognito: Bool
   let tr: (String) -> String
+  var authorLabel: String? = nil
   let close: () -> Void
   @State private var target: SiteLinkTarget?
   @State private var problem: String?
@@ -1385,6 +1616,9 @@ private enum DetailDestination: Hashable, Identifiable {
       case .search(let source, let url):
         SourceResults(session: session, library: library, site: source, locale: locale,
           incognito: incognito, tr: tr, startingLink: url, close: close)
+      case .authorPlaylist(let source, let url):
+        AuthorVideoDestination(session: session, library: library, site: source, url: url,
+          author: authorLabel ?? url.lastPathComponent, locale: locale, incognito: incognito, tr: tr, close: close)
       default:
         VStack {
           Button(tr("返回"), action: close)
@@ -1407,6 +1641,237 @@ private enum DetailDestination: Hashable, Identifiable {
       } catch { if !Task.isCancelled { problem = siteMessage(error) } }
     }.siteConfirmation(prompt, tr: tr)
   }
+}
+
+// Queue display and native playback use distinct identities: a saved cursor is never a media timestamp.
+private struct AuthorPlayRequest: Identifiable {
+  let id = UUID()
+  let list: AuthorVideoList
+  let permission: AuthorPlaylistPermission
+}
+
+@MainActor private struct AuthorCurrentItem: View {
+  let session: ProgressSession
+  let list: AuthorVideoList
+  @State private var seconds: Int64?
+  var body: some View {
+    VStack(alignment: .leading) {
+      Text(list.author).font(.headline)
+      if list.items.indices.contains(list.index) {
+        Text(list.items[list.index].title)
+        HStack {
+          Text("\(list.index + 1) / \(list.items.count)")
+          if let seconds { Text(verbatim: String(format: "%lld:%02lld", seconds / 60, seconds % 60)) }
+        }.font(.caption.monospacedDigit())
+      }
+    }.task(id: list.current) {
+      seconds = nil
+      let progress = try? await session.authorVideoResume(source: list.source, id: list.current)
+      if !Task.isCancelled { seconds = progress?.position }
+    }
+  }
+}
+
+@MainActor struct SavedAuthorVideoLists: View {
+  let session: ProgressSession
+  let library: SourceLibrary
+  let incognito: Bool
+  let tr: (String) -> String
+  let back: () -> Void
+  @State private var lists: [AuthorVideoList]?
+  @State private var play: AuthorPlayRequest?
+  @State private var attempt = 0
+  @State private var problem = false
+  @State private var opening: Task<Void, Never>?
+
+  var body: some View {
+    Group {
+      if let play {
+        AuthorVideoPlayback(session: session, library: library, request: play, incognito: incognito, tr: tr) {
+          self.play = nil; attempt += 1
+        }.id(play.id)
+      } else {
+        VStack(alignment: .leading) {
+          HStack { Button(tr("返回"), action: back); Text(tr("播放列表")).font(.headline) }.padding(.horizontal)
+          if problem { Button(tr("重试")) { attempt += 1 } }
+          if let lists {
+            if lists.isEmpty { Text(tr("没有播放列表")) }
+            List(Array(lists.enumerated()), id: \.offset) { _, row in
+              Button { open(row) } label: { AuthorCurrentItem(session: session, list: row) }
+                .disabled(opening != nil)
+            }
+          } else if !problem { ProgressView() }
+        }
+      }
+    }.task(id: attempt) {
+      do { let rows = try await session.authorPlaylists(); try Task.checkCancellation(); lists = rows; problem = false }
+      catch { if !Task.isCancelled { problem = true } }
+    }.onDisappear { opening?.cancel(); opening = nil }
+  }
+  private func open(_ list: AuthorVideoList) {
+    guard opening == nil else { return }
+    opening = Task {
+      defer { opening = nil }
+      do {
+        let permission = try await session.authorPlaylistPermission()
+        try Task.checkCancellation()
+        play = .init(list: list, permission: permission)
+      } catch { if !Task.isCancelled { problem = true } }
+    }
+  }
+}
+
+@MainActor private struct AuthorVideoDestination: View {
+  let session: ProgressSession
+  let library: SourceLibrary
+  let site: InstalledSite
+  let url: URL
+  let author, locale: String
+  let incognito: Bool
+  let tr: (String) -> String
+  let close: () -> Void
+  @State private var play: AuthorPlayRequest?
+  @State private var previous: AuthorVideoList?
+  @State private var loaded = false
+  @State private var attempt = 0
+  @State private var readFailed = false
+  @State private var task: Task<Void, Never>?
+  @State private var collector = AuthorPlaylistCollector()
+  @State private var permission: AuthorPlaylistPermission?
+  @State private var shouldPlay = true
+  @State private var failure: String?
+  @State private var empty = false
+  @StateObject private var prompt = SitePrompt()
+  var body: some View {
+    Group {
+      if let play {
+        AuthorVideoPlayback(session: session, library: library, request: play, incognito: incognito, tr: tr) {
+          self.play = nil; attempt += 1
+        }.id(play.id)
+      } else {
+        VStack(alignment: .leading) {
+          Text(author).font(.headline)
+          if let previous { AuthorCurrentItem(session: session, list: previous) }
+          if task != nil {
+            HStack { ProgressView(); Text(verbatim: String(collector.count)); Button(tr("取消")) { task?.cancel() } }
+          } else if readFailed {
+            Button(tr("重试")) { attempt += 1 }
+          } else if loaded {
+            HStack {
+              if let previous {
+                Button(tr("继续播放")) { resume(previous) }
+                Button(tr("更新列表")) { collect(playWhenReady: false) }.disabled(incognito)
+              } else { Button(tr("播放全部")) { collect(playWhenReady: true) } }
+            }
+          }
+          if let failure {
+            Text(tr(failure))
+            if task == nil { Button(tr("重试")) { collect(playWhenReady: shouldPlay, retry: true) } }
+          }
+          if empty { Text(tr("暂无内容")) }
+          SourceResults(session: session, library: library, site: site, locale: locale, incognito: incognito,
+                        tr: tr, startingLink: url, close: close)
+        }
+      }
+    }.siteConfirmation(prompt, tr: tr)
+    .task(id: attempt) {
+      do {
+        let list = try await session.authorPlaylists().first { $0.source == site.key && $0.url == url.absoluteString }
+        try Task.checkCancellation(); previous = list; loaded = true; readFailed = false
+      } catch { if !Task.isCancelled { readFailed = true; loaded = false } }
+    }.onDisappear { task?.cancel() }
+  }
+  private func resume(_ list: AuthorVideoList) {
+    guard task == nil else { return }
+    task = Task {
+      defer { task = nil }
+      do {
+        let p = try await session.authorPlaylistPermission()
+        try Task.checkCancellation(); play = .init(list: list, permission: p)
+      } catch { if !Task.isCancelled { readFailed = true } }
+    }
+  }
+  private func collect(playWhenReady: Bool, retry: Bool = false) {
+    guard task == nil else { return }
+    if !retry { collector = .init(); permission = nil; shouldPlay = playWhenReady }
+    failure = nil; empty = false
+    task = Task {
+      defer { task = nil }
+      do {
+        if permission == nil { permission = try await session.authorPlaylistPermission() }
+        guard let permission else { throw CancellationError() }
+        while !collector.complete {
+          try Task.checkCancellation()
+          let page = collector.page, cursor = collector.cursor
+          let part = try await prompt.perform { ticket in
+            try await session.authorPlaylistPage(library, site: site, url: url, page: page, cursor: cursor, confirmation: ticket)
+          }
+          try Task.checkCancellation()
+          try collector.append(part)
+        }
+        let finished = try await session.finishAuthorPlaylist(collector, source: site.key, url: url, author: author, permission: permission)
+        try Task.checkCancellation()
+        if let finished {
+          if shouldPlay { play = .init(list: finished, permission: permission) }
+          else { attempt += 1 }
+        } else { empty = true }
+      } catch { if !Task.isCancelled { failure = siteMessage(error) } }
+    }
+  }
+}
+
+@MainActor private struct AuthorVideoPlayback: View {
+  let session: ProgressSession
+  let library: SourceLibrary
+  let request: AuthorPlayRequest
+  let incognito: Bool
+  let tr: (String) -> String
+  let close: () -> Void
+  @State private var choice: String?
+  @State private var list: AuthorVideoList?
+  @State private var key: ChapterKey?
+  @State private var retry = 0
+  @State private var error: String?
+  @StateObject private var prompt = SitePrompt()
+
+  var body: some View {
+    Group {
+      if let key, let list, list.items.indices.contains(list.index) {
+        let i = list.index
+        MovieReader(key: key, title: list.items[i].title, incognito: incognito, showBack: true, tr: tr, back: close,
+                    library: library, playlistPermission: request.permission,
+                    playlistPrevious: i > 0 ? { choose(list.items[i-1].id) } : nil,
+                    playlistNext: i+1 < list.items.count ? { choose(list.items[i+1].id) } : nil,
+                    playlistItems: list.items, choosePlaylistItem: choose).id(key)
+      } else {
+        VStack {
+          Button(tr("返回"), action: close)
+          if let error { Text(tr(error)); Button(tr("重试")) { retry += 1 } }
+          else { ProgressView() }
+        }
+      }
+    }.siteConfirmation(prompt, tr: tr)
+    .task(id: retry) {
+      error = nil
+      let wanted = choice ?? request.list.current
+      do {
+        let resolved = try await prompt.perform { ticket in
+          try await session.siteDetail(library, site: request.list.source, id: wanted, confirmation: ticket)
+        }
+        try Task.checkCancellation()
+        guard resolved.id == wanted else { throw SiteReadError.malformed }
+        let resume = try await session.authorVideoResume(source: request.list.source, id: wanted)
+        let chapters = (resolved.chapters ?? []).map(\.id).filter { !$0.isEmpty }
+        let fallback = resolved.singleChapterId.flatMap { $0.isEmpty ? nil : $0 } ?? "_"
+        let chapter = resume?.chapterId.flatMap { (chapters.isEmpty ? [fallback] : chapters).contains($0) ? $0 : nil }
+          ?? chapters.first ?? fallback
+        let updated = try await session.selectAuthorVideo(request.list, id: wanted, permission: request.permission)
+        try Task.checkCancellation()
+        list = updated; key = ChapterKey(source: updated.source, workId: wanted, chapterId: chapter)
+      } catch { if !Task.isCancelled { self.error = siteMessage(error) } }
+    }
+  }
+  private func choose(_ id: String) { key = nil; choice = id; retry += 1 }
 }
 
 @MainActor private struct SiteCommentBody: View {

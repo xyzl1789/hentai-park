@@ -69,6 +69,7 @@ impl SourceCatalog {
                 }
                 _ => state.set_option(name, value, &call)?,
             }
+            self.warm.invalidate(key);
         }
         let settings = &state.snapshot()["settings"];
         let mut values = Map::new();

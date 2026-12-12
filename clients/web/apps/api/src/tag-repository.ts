@@ -6,13 +6,13 @@ import {officialRepositories} from '@hentai-park/domain-model';
 import {isSourceKey} from '@hentai-park/source-contract';
 import {compareRelease,isReleaseVersion,tagLocales,validateTagPack,storeTagPack} from './tag-packs.js';
 type Entry={source:string;locale:string;version:string;url:string;sha256:string};
-const base=officialRepositories.base;
+const {base,legacyBase}=officialRepositories;
 const fail=(code:string,statusCode=400)=>Object.assign(new Error('Tag repository '+code),{code,statusCode,publicError:true,retryable:false});
 export function parseTagRepository(value:unknown):Entry[]{
   if(!value||typeof value!=='object'||Array.isArray(value)||!('schema'in value)||value.schema!==1||!('packs'in value)||!Array.isArray(value.packs)||value.packs.length>10000)throw fail('INVALID_MANIFEST');
   const seen=new Set<string>();return value.packs.map(item=>{if(!item||typeof item!=='object'||Array.isArray(item))throw fail('INVALID_MANIFEST');const row=item as Record<string,unknown>;
     if(!isSourceKey(row.source)||!tagLocales.includes(String(row.locale))||!isReleaseVersion(row.version)||typeof row.sha256!=='string'||!/^[a-f0-9]{64}$/i.test(row.sha256)||typeof row.url!=='string')throw fail('INVALID_MANIFEST');
-    const entry={source:String(row.source),locale:String(row.locale),version:row.version,url:row.url,sha256:row.sha256.toLowerCase()},key=JSON.stringify([entry.source,entry.locale]);let url:URL;try{url=new URL(entry.url);}catch{throw fail('INVALID_MANIFEST');}
+    const entry={source:String(row.source),locale:String(row.locale),version:row.version,url:row.url.startsWith(legacyBase+'/')?base+row.url.slice(legacyBase.length):row.url,sha256:row.sha256.toLowerCase()},key=JSON.stringify([entry.source,entry.locale]);let url:URL;try{url=new URL(entry.url);}catch{throw fail('INVALID_MANIFEST');}
     const commit=url.pathname.split('/')[3];if(!commit||!/^[a-f0-9]{40}$/i.test(commit)||entry.url!==base+'/'+commit+'/assets/tag_translations/'+entry.source+'/'+entry.locale+'.json'||seen.has(key))throw fail('INVALID_MANIFEST');seen.add(key);return entry;
   });
 }

@@ -37,13 +37,14 @@ export function LanguageTools(){
   </section>;
 }
 
-export function TranslateText({text,automatic=false}:{text:string;automatic?:boolean}){
+export function TranslateText({text,automatic=false,requested=false}:{text:string;automatic?:boolean;requested?:boolean}){
   const prefs={settings:useContext(PreferenceSettingsContext),ready:true},container=useRef<HTMLElement>(null),[visible,setVisible]=useState(false);useEffect(()=>{const observer=new IntersectionObserver(entries=>setVisible(entries.some(entry=>entry.isIntersecting)));if(container.current)observer.observe(container.current);return()=>observer.disconnect();},[]);
   const language=useLanguage(),[translated,setTranslated]=useState(''),[message,setMessage]=useState(''),[busy,setBusy]=useState(false);useEffect(()=>{setTranslated('');setMessage('');},[text,language]);
   const controller=useRef<AbortController|undefined>(undefined);useEffect(()=>()=>{controller.current?.abort();setBusy(false);},[text,language]);
   const translate=async()=>{controller.current?.abort();const active=new AbortController();controller.current=active;setBusy(true);setMessage('');setTranslated('');try{const result=await translateContent(text,language,active.signal,setTranslated);if(!active.signal.aborted)setTranslated(result);}catch(error){if(!active.signal.aborted)setMessage(error instanceof Error?error.message:t('翻译失败，原文仍可使用。'));}finally{if(controller.current===active)setBusy(false);}};
-  useEffect(()=>{if((visible||automatic)&&prefs.ready&&prefs.settings.autoTranslateContent===true&&prefs.settings.contentTranslationEnabled===true&&text.trim())void translate();return()=>controller.current?.abort();},[automatic?true:visible,automatic,prefs.ready,prefs.settings.autoTranslateContent,prefs.settings.contentTranslationEnabled,text,language]);
-  return <aside ref={container} style={{display:'grid',gap:12,lineHeight:1.7}} aria-label={t('内容翻译')}>{!automatic||message?<button className="chip" disabled={busy||!text} onClick={()=>void translate()}>{busy?t('正在翻译'):t('翻译此段内容')}</button>:null}{busy?<button className="chip" onClick={()=>{controller.current?.abort();setBusy(false);setMessage(t('翻译已取消，原文仍可使用。'));}}>{t('取消翻译')}</button>:null}{translated?<><p style={{margin:0,whiteSpace:'pre-wrap'}}>{translated}</p><small>{t('机器翻译，原文保留。')}</small></>:null}{message?<p role="status">{message}</p>:null}</aside>;
+  const canStart = prefs.settings.contentTranslationEnabled===true && (requested ? visible : (visible || automatic) && prefs.settings.autoTranslateContent===true);
+  useEffect(()=>{if(canStart && text.trim())void translate();return()=>controller.current?.abort();},[canStart,text,language]);
+  return <aside ref={container} style={{display:'grid',gap:12,lineHeight:1.7}} aria-label={t('内容翻译')}>{(!automatic&&!requested)||message?<button className="chip" disabled={busy||!text} onClick={()=>void translate()}>{busy?t('正在翻译'):t('翻译此段内容')}</button>:null}{busy?<button className="chip" onClick={()=>{controller.current?.abort();setBusy(false);setMessage(t('翻译已取消，原文仍可使用。'));}}>{t('取消翻译')}</button>:null}{translated?<><p style={{margin:0,whiteSpace:'pre-wrap'}}>{translated}</p><small>{t('机器翻译，原文保留。')}</small></>:null}{message?<p role="status">{message}</p>:null}</aside>;
 }
 type PackIdentity = Pick<Pack, 'source' | 'locale'>;
 const packEvent = 'hp:tag-packs';

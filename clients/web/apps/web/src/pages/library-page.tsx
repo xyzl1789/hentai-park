@@ -1,4 +1,4 @@
-import { useContext, useEffect, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
 import { EmptyState, SegmentedTabs, StatusMessage, confirmAction } from '@hentai-park/design-system';
 import { workIdentityKey } from '@hentai-park/domain-model';
 import { allPages, api, historyScopeKey, request, type ApiWork, type LibraryEntry } from '../api.js';
@@ -6,6 +6,7 @@ import { CategoryCatalog, SourceNames, identityMatches, navigateClick } from '..
 import { categoryLabels, domainOrder } from '../browse-ui.js';
 import { CategoryEditor } from '../collection-controls.js';
 import { CoverImage } from '../cover-image.js';
+import {AuthorShelf} from '../author-playlists.js';
 import { LibraryManagement } from '../data-controls.js';
 import { t } from '../i18n.js';
 import { LibraryBatch } from '../library-batch.js';
@@ -35,6 +36,15 @@ export function LibraryPage({
   const version = useServerVersion();
   const [checking, setChecking] = useState(false);
   const [checkMessage, setCheckMessage] = useState('');
+  const activeCheck = useRef<AbortController | null>(null);
+  useEffect(() => {
+    setChecking(false);
+    setCheckMessage('');
+    return () => {
+      activeCheck.current?.abort();
+      activeCheck.current = null;
+    };
+  }, [category, view]);
 
   const state = useAsync(
     async (signal) => {
@@ -56,19 +66,30 @@ export function LibraryPage({
   const sourceState = useAsync(() => allPages(api.sources), [version]);
 
   const checkUpdates = async () => {
+    if (activeCheck.current) {
+      activeCheck.current.abort();
+      return;
+    }
+    const current = new AbortController();
+    activeCheck.current = current;
     setChecking(true);
     setCheckMessage('');
     try {
       const result = await request<{ checked: number; updated: number; failed?: number }>('/api/v1/library/check-updates', {
         method: 'POST',
         body: JSON.stringify(category ? { category } : {}),
+        signal: current.signal,
       });
+      if (activeCheck.current !== current) return;
       setCheckMessage(`${t('检查完成')} · ${result.checked} / +${result.updated}`);
-      window.dispatchEvent(new Event('hp:invalidate'));
     } catch (reason) {
-      setCheckMessage(errorMessage(reason));
+      if (activeCheck.current === current) setCheckMessage(current.signal.aborted ? t('已取消') : errorMessage(reason));
     } finally {
-      setChecking(false);
+      if (activeCheck.current === current) {
+        activeCheck.current = null;
+        setChecking(false);
+        window.dispatchEvent(new Event('hp:invalidate'));
+      }
     }
   };
 
@@ -309,6 +330,7 @@ export function LibraryPage({
         </div>
       ) : null}
 
+      {!historyMode && <AuthorShelf/>}
       {!historyMode && <details className="browse-tools">
         <summary>{t('分类与历史管理')}</summary>
         <LibraryManagement />
@@ -325,8 +347,8 @@ export function LibraryPage({
               { value: 'recent', label: t('更新'), badge: updatesFeed.data?.items.length || undefined },
             ]}
           />
-          <button className="chip" disabled={checking} onClick={() => void checkUpdates()}>
-            {checking ? t('正在检查收藏更新') : t('检查收藏更新')}
+          <button className="chip" onClick={() => void checkUpdates()}>
+            {checking ? t('取消') : t('检查收藏更新')}
           </button>
         </div>
       ) : (

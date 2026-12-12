@@ -86,11 +86,24 @@ internal fun ExportLibrary(prefs:ReaderPreferences, back:()->Unit) {
     var failed by remember { mutableStateOf(false) }
     var confirming by remember { mutableStateOf<ExportedFile?>(null) }
     val jobs=ExportJobs.tasks.toMap()
+    val saver=rememberDocumentSaver { saved ->
+        if(saved!=null) android.widget.Toast.makeText(context,
+            prefs.tr(if(saved) "已保存" else "保存失败，请重试"),android.widget.Toast.LENGTH_SHORT).show()
+    }
     LaunchedEffect(jobs,prefs.downloadDirectory,revision) {
         failed=false
         try { rows=withContext(Dispatchers.IO){exportedFiles(context,prefs.downloadDirectory)} }
         catch(e:CancellationException){throw e}
         catch(_:Exception){failed=true}
+    }
+    fun save(row:ExportedFile) {
+        scope.launch {
+            try {
+                val uri=withContext(Dispatchers.IO) { check(row.isCurrent());ExportFileProvider.grant(context,row.file) }
+                saver(uri,row.file.name,if(row.file.extension=="pdf") "application/pdf" else "application/vnd.comicbook+zip")
+            } catch(e:CancellationException){throw e}
+            catch(_:Exception){failed=true}
+        }
     }
     fun share(row:ExportedFile) {
         try {
@@ -124,6 +137,7 @@ internal fun ExportLibrary(prefs:ReaderPreferences, back:()->Unit) {
                 ListItem(headlineContent={Text(row.file.name)},supportingContent={Text(android.text.format.Formatter.formatShortFileSize(context,row.size))},
                     modifier=Modifier.clickable{share(row)},trailingContent={
                         Row {
+                            TextButton(onClick={save(row)}){Text(prefs.tr("保存"))}
                             TextButton(onClick={share(row)}){Text(prefs.tr("分享"))}
                             TextButton(onClick={confirming=row}){Text(prefs.tr("删除"))}
                         }

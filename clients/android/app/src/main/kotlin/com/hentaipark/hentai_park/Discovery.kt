@@ -6,6 +6,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -14,15 +15,20 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
@@ -48,8 +54,10 @@ internal fun JSONObject.hasMetadataFor(domain: String): Boolean {
 }
 
 internal fun sourceMessage(e: Exception) = when (e) {
-    is SourceFailure.Timeout -> "请求超时"
-    is SourceFailure.Network -> "网络连接失败"
+    is SourceFailure.ConfirmationRequired -> "站点需要在浏览器中确认后访问"
+    is SourceFailure.FirewallBlocked -> "站点拒绝了当前网络的访问，请更换网络或代理后重试"
+    is SourceFailure.Timeout, is SourceFailure.ReceiveTimeout -> "请求超时"
+    is SourceFailure.Network, is SourceFailure.Connection -> "网络连接失败"
     is SourceFailure.LoginRequired -> "这个站点需要登录后才能浏览"
     is ManualReadDismissed -> if (e.reviewed) "请核对原站操作结果" else "已取消"
     else -> "站点加载失败，请重试"
@@ -219,11 +227,23 @@ internal fun Discovery(store: ProgressStore, prefs: ReaderPreferences, initialSo
             }}
             return@Column
         }
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal=8.dp)){
-            TextButton(onClick={aggregate=true}){Text(prefs.tr("搜索"))}
-            if(catalog.any{it.optBoolean("rankings")})TextButton(onClick={special="排行榜"}){Text(prefs.tr("排行榜"))}
-            if(catalog.any{it.optBoolean("metadata")})TextButton(onClick={special="作品资料"}){Text(prefs.tr("作品资料"))}
-            if(catalog.any{it.optBoolean("reverse")})TextButton(onClick={reverse=true}){Text(prefs.tr("图片反搜"))}
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = ParkGap.page, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+        ) {
+            ParkCapsuleChip(label = prefs.tr("搜索"), selected = false, onClick = { aggregate = true }, leadingIcon = R.drawable.search_action, isTab = false)
+            if (catalog.any { it.optBoolean("rankings") }) {
+                ParkCapsuleChip(label = prefs.tr("排行榜"), selected = false, onClick = { special = "排行榜" }, leadingIcon = R.drawable.ranking_action, isTab = false)
+            }
+            if (catalog.any { it.optBoolean("metadata") }) {
+                ParkCapsuleChip(label = prefs.tr("作品资料"), selected = false, onClick = { special = "作品资料" }, isTab = false)
+            }
+            if (catalog.any { it.optBoolean("reverse") }) {
+                ParkCapsuleChip(label = prefs.tr("图片反搜"), selected = false, onClick = { reverse = true }, leadingIcon = R.drawable.image_search_action, isTab = false)
+            }
         }
         val ordinary = catalog.filterNot {
             it.optBoolean("metadata") || it.optBoolean("rankingOnly") || it.optBoolean("reverseOnly")
@@ -702,7 +722,17 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
         }
         return
     }
-    if(chart==null && linkHeader==null) Text(site.optString("name",source),Modifier.padding(horizontal=16.dp),style=MaterialTheme.typography.headlineSmall,fontFamily=FontFamily.Serif)
+    if (chart == null && linkHeader == null) {
+        Text(
+            text = site.optString("name", source),
+            modifier = Modifier.padding(horizontal = ParkGap.page, vertical = 2.dp),
+            style = MaterialTheme.typography.titleLarge,
+            fontFamily = FontFamily.Serif,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
     if (postTarget == null && searchLink == null && chart == null && site.optJSONObject("account") != null) {
         SiteAccountStrip(source, site, prefs) { retry++ }
     }
@@ -729,22 +759,65 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
             input = androidx.compose.ui.text.input.TextFieldValue(keyword, androidx.compose.ui.text.TextRange(keyword.length))
             submit(listOf(keyword))
         }
-        if (!metadata && capabilities.optBoolean("search")) KeywordTranslationButton(input.text.trim(), prefs) {
-            submit(it)
+        if (!metadata && capabilities.optBoolean("search")) {
+            Box(Modifier.padding(horizontal = ParkGap.page)) {
+                KeywordTranslationButton(input.text.trim(), prefs) { submit(it) }
+            }
         }
     }
-    if(postTarget==null && searchLink==null && chart==null) Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal=12.dp),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-        if(presetKey!=null || options.isNotEmpty() || common.length()>0) TextButton(enabled=optionsReady,onClick={filtering=true}){Text(prefs.tr("筛选"))}
-        if(hasSubscriptionEntry && subscription?.optBoolean("joinedTargets")==true) {
-            val creators=subscription.optBoolean("joinedCreators")
-            val channels=subscription.optBoolean("communities")
-            if(creators || !channels) TextButton(onClick={joined=false}) {Text(prefs.tr(if(creators) "已关注博主" else "已加入或已关注"))}
-            if(channels) TextButton(onClick={joined=true}) {Text(prefs.tr("已加入频道"))}
-        }
-        if(!searchOnly)(feeds.map { false to it }+boards.map{true to it}).forEach { (rank,f) ->
-            val key=f.getString("key")
-            FilterChip(!searching && ranking==rank && key==feed,{useInitialFilters=false;board=rank;feed=key;query="";input=androidx.compose.ui.text.input.TextFieldValue("")},
-                {Text(copy.text(f.optString("label",key),emptyMap()))})
+    if(postTarget==null && searchLink==null && chart==null) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = ParkGap.page, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (presetKey != null || options.isNotEmpty() || common.length() > 0) {
+                ParkCapsuleChip(
+                    label = prefs.tr("筛选"),
+                    selected = filtering,
+                    onClick = { if (optionsReady) filtering = true },
+                    leadingIcon = R.drawable.tune,
+                    isTab = false,
+                )
+            }
+            if (hasSubscriptionEntry && subscription?.optBoolean("joinedTargets") == true) {
+                val creators = subscription.optBoolean("joinedCreators")
+                val channels = subscription.optBoolean("communities")
+                if (creators || !channels) {
+                    ParkCapsuleChip(
+                        label = prefs.tr(if (creators) "已关注博主" else "已加入或已关注"),
+                        selected = false,
+                        onClick = { joined = false },
+                        isTab = false,
+                    )
+                }
+                if (channels) {
+                    ParkCapsuleChip(
+                        label = prefs.tr("已加入频道"),
+                        selected = false,
+                        onClick = { joined = true },
+                        isTab = false,
+                    )
+                }
+            }
+            if (!searchOnly) (feeds.map { false to it } + boards.map { true to it }).forEach { (rank, f) ->
+                val key = f.getString("key")
+                val selectedChip = !searching && ranking == rank && key == feed
+                ParkCapsuleChip(
+                    label = copy.text(f.optString("label", key), emptyMap()),
+                    selected = selectedChip,
+                    onClick = {
+                        useInitialFilters = false
+                        board = rank
+                        feed = key
+                        query = ""
+                        input = androidx.compose.ui.text.input.TextFieldValue("")
+                    },
+                )
+            }
         }
     }
     if(filtering) DiscoveryFilters(source,feed,query,options,common,filterText,copy,prefs,{filtering=false},presetKey,searching) {
@@ -754,41 +827,86 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
         (if(searching) keywords.size<=1 && (query.isNotBlank() || useInitialFilters || submittedFilter) else postTarget!=null || feed.isNotBlank())
     var postMode by rememberSaveable(source,method,query,feed) { mutableStateOf(false) }
     if(postScope) {
-        if (capabilities.optBoolean("album")) TextButton(onClick={
-            val selected=JSONObject(filterText)
-            val values=selected.optJSONObject("options") ?: JSONObject()
-            val shared=selected.optJSONObject("common") ?: JSONObject()
-            albumScope=(if(postTarget!=null) JSONObject().put("target",postTarget) else if(searching) JSONObject().put("search",JSONObject().put("keyword",query).put("filters",values).put("common",shared))
-                else JSONObject().put("feed",feed).put("options",values).put("common",shared)).toString()
-        }) { Text(prefs.tr("相册")) }
-        if (site.optBoolean("postShortVideos")) TextButton(onClick={postMode=true}) { Text(prefs.tr("短视频模式")) }
+        Row(
+            modifier = Modifier.padding(horizontal = ParkGap.page, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+        ) {
+            if (capabilities.optBoolean("album")) {
+                ParkCapsuleChip(
+                    label = prefs.tr("相册"),
+                    selected = false,
+                    isTab = false,
+                    onClick = {
+                        val selected=JSONObject(filterText)
+                        val values=selected.optJSONObject("options") ?: JSONObject()
+                        val shared=selected.optJSONObject("common") ?: JSONObject()
+                        albumScope=(if(postTarget!=null) JSONObject().put("target",postTarget) else if(searching) JSONObject().put("search",JSONObject().put("keyword",query).put("filters",values).put("common",shared))
+                            else JSONObject().put("feed",feed).put("options",values).put("common",shared)).toString()
+                    },
+                )
+            }
+            if (site.optBoolean("postShortVideos")) {
+                ParkCapsuleChip(
+                    label = prefs.tr("短视频模式"),
+                    selected = false,
+                    isTab = false,
+                    onClick = { postMode = true },
+                )
+            }
+        }
         if (postMode) PostVideoSequence(store,prefs,source,allRows,delivered?.first ?: 0,cursor,delivered==null || more,
             true,null,postTarget!=null,{filter.matchItem(source,it)},{n,t->moviePage(n,t,true)}) {postMode=false}
     }
-    if (postTarget != null) Row(Modifier.horizontalScroll(rememberScrollState()),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
-        SearchVisibilityOptions(prefs,showBlocked,hidePreviews,{showBlocked=it},if (supportsPreviews) { value -> hidePreviews=value } else null)
-        for ((type,label) in listOf("all" to "全部","image" to "图片","video" to "视频","text" to "纯文本","media" to "仅有媒体")) {
-            FilterChip(postType==type,{postType=type},{Text(prefs.tr(label))})
+    if (postTarget != null) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = ParkGap.page, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+        ) {
+            SearchVisibilityOptions(prefs, showBlocked, hidePreviews, { showBlocked = it }, if (supportsPreviews) { value -> hidePreviews = value } else null)
+            for ((type, label) in listOf("all" to "全部", "image" to "图片", "video" to "视频", "text" to "纯文本", "media" to "仅有媒体")) {
+                ParkCapsuleChip(label = prefs.tr(label), selected = postType == type, onClick = { postType = type })
+            }
         }
-        IconButton(enabled=!busy,onClick={restartFeed()}) { Icon(painterResource(R.drawable.refresh_action),prefs.tr("刷新")) }
     }
     if(voiceFilter) {
-        Row(Modifier.horizontalScroll(rememberScrollState())) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = ParkGap.page),
+            horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+        ) {
             SettingChoice(prefs.tr("类型"),voiceForm,mapOf("all" to "全部","audioOnly" to "纯音频","videoOnly" to "带视频","mixed" to "音画混合","unknown" to "未标注").mapValues { prefs.tr(it.value) },true){voiceForm=it}
             SettingChoice(prefs.tr("语言"),voiceLanguage,mapOf("all" to "全部","chineseSpoken" to "中文配音","chineseSubtitled" to "中文字幕","foreignOriginal" to "外语原版","unknown" to "未标注").mapValues { prefs.tr(it.value) },true){voiceLanguage=it}
         }
     }
-    if (searching) SearchVisibilityOptions(prefs,showBlocked,hidePreviews,{ showBlocked=it },{ hidePreviews=it })
-    if (ranking && chart == null) SearchVisibilityOptions(prefs,showBlocked,false,{ showBlocked=it })
-    if (feedPage || method == BrowseMethod.SEARCH_LINK && linkHeader == null) {
-        Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+    if (searching) {
+        Box(Modifier.padding(horizontal = ParkGap.page, vertical = 2.dp)) {
+            SearchVisibilityOptions(prefs, showBlocked, hidePreviews, { showBlocked = it }, { hidePreviews = it })
+        }
+    }
+    if (ranking && chart == null) {
+        Box(Modifier.padding(horizontal = ParkGap.page, vertical = 2.dp)) {
+            SearchVisibilityOptions(prefs, showBlocked, false, { showBlocked = it })
+        }
+    }
+    if (id == null && (feedPage || method == BrowseMethod.SEARCH_LINK && linkHeader == null || postTarget != null)) {
+        DetailBarActions {
             IconButton(enabled = !busy, onClick = { restartFeed() }) {
                 Icon(painterResource(R.drawable.refresh_action), prefs.tr("刷新"))
             }
             if (feedPage) {
-                if (!article) IconButton(onClick = { listMode = !listMode }) {
-                    Icon(painterResource(if (listMode) R.drawable.grid_action else R.drawable.list_action),
-                        prefs.tr(if (listMode) "切换为卡片" else "切换为单行列表"))
+                if (!article) {
+                    IconButton(onClick = { listMode = !listMode }) {
+                        Icon(
+                            painterResource(if (listMode) R.drawable.grid_action else R.drawable.list_action),
+                            prefs.tr(if (listMode) "切换为卡片" else "切换为单行列表"),
+                        )
+                    }
                 }
                 var open by remember { mutableStateOf(false) }
                 Box {
@@ -796,14 +914,25 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
                         Icon(painterResource(R.drawable.more_action), prefs.tr("更多"))
                     }
                     DropdownMenu(open, { open = false }) {
-                        DropdownMenuItem(text = { Text(prefs.tr(if (showBlocked) "隐藏已屏蔽内容" else "显示已屏蔽内容")) },
-                            onClick = { showBlocked = !showBlocked; open = false })
-                        if (supportsPreviews) DropdownMenuItem(text = { Text(prefs.tr(if (hidePreviews) "显示仅供预览的作品" else "隐藏仅供预览的作品")) },
-                            onClick = { hidePreviews = !hidePreviews; open = false })
-                        DropdownMenuItem(text = { Text(prefs.tr("跳转指定页")) }, enabled = !busy,
-                            onClick = { choosingPage = true; open = false })
-                        DropdownMenuItem(text = { Text(prefs.tr("回到顶部")) },
-                            onClick = { open = false; feedScope.launch { list.animateScrollToItem(0) } })
+                        DropdownMenuItem(
+                            text = { Text(prefs.tr(if (showBlocked) "隐藏已屏蔽内容" else "显示已屏蔽内容")) },
+                            onClick = { showBlocked = !showBlocked; open = false },
+                        )
+                        if (supportsPreviews) {
+                            DropdownMenuItem(
+                                text = { Text(prefs.tr(if (hidePreviews) "显示仅供预览的作品" else "隐藏仅供预览的作品")) },
+                                onClick = { hidePreviews = !hidePreviews; open = false },
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text(prefs.tr("跳转指定页")) },
+                            enabled = !busy,
+                            onClick = { choosingPage = true; open = false },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(prefs.tr("回到顶部")) },
+                            onClick = { open = false; feedScope.launch { list.animateScrollToItem(0) } },
+                        )
                     }
                 }
             }
@@ -826,7 +955,18 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
             preview=selected,canInteract=capabilities.optBoolean("interaction"))
     }
     val grid = linkHeader != null || feedPage && !article && !listMode
-    val columns = if (grid) (androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp / 140).coerceIn(2, 6) else 1
+    val authorGrid = linkHeader != null
+    val configuration = LocalConfiguration.current
+    val kind = site.optString("type")
+    val category = site.optString("category")
+    val live = category == "live"
+    val gridAspect = if (authorGrid) 16f / 9f else shelfGridAspect(view, kind, category)
+    val columns = if (grid) adaptiveGridColumns(
+        screenWidthDp = configuration.screenWidthDp,
+        fontScale = configuration.fontScale,
+        fixedColumns = if (authorGrid) 0 else prefs.gridColumns,
+        landscape = gridAspect > 1f,
+    ) else 1
     PullToRefreshBox(
         isRefreshing = busy && jumpTarget == 1,
         onRefresh = {
@@ -834,36 +974,83 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
         },
         modifier = Modifier.fillMaxWidth()
     ) {
-        LazyColumn(state=list, modifier=Modifier.fillMaxSize()){
+        LazyColumn(
+            state = list,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp),
+        ) {
             if (linkHeader != null) item(key = "link-header") { linkHeader() }
             if (grid) {
                 items(view.chunked(columns)) { group ->
-                    val authorGrid = linkHeader != null
-                    Row(Modifier.fillMaxWidth().padding(horizontal = if (authorGrid) 16.dp else 12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(if (authorGrid) 12.dp else 8.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = ParkGap.page),
+                        horizontalArrangement = Arrangement.spacedBy(if (authorGrid) 12.dp else 8.dp),
+                    ) {
                         for (row in group) {
                             val workId = row.optString("id")
                             val title = row.optString("title").ifBlank { row.optString("name") }
-                            Column(Modifier.weight(1f).clickable(enabled = workId.isNotBlank() &&
-                                (metadata || short || capabilities.optBoolean("detail"))) { select(row) }
-                                .padding(top = 4.dp, bottom = if (authorGrid) 16.dp else 4.dp)) {
+                            val aspect = if (authorGrid) 16f / 9f else itemCoverAspect(row, kind, category)
+                            val duration = if (authorGrid || live) "" else row.optString("duration").ifBlank { row.optString("length") }
+                            val badge = if (authorGrid || live) "" else row.optString("badge")
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable(
+                                        enabled = workId.isNotBlank() &&
+                                            (metadata || short || capabilities.optBoolean("detail")),
+                                    ) { select(row) }
+                                    .padding(top = 4.dp, bottom = if (authorGrid) 16.dp else 8.dp),
+                            ) {
                                 val url = row.optString("cover")
-                                Surface(modifier = Modifier.fillMaxWidth().aspectRatio(if (authorGrid) 16f / 9 else .72f),
-                                    color = if (authorGrid) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surfaceContainer,
-                                    shape = MaterialTheme.shapes.small) {
-                                    if (url.startsWith("https://")) OnlinePicture(images, url, title, prefs, cover = true,
-                                        sourceBlurred = row.optBoolean("coverBlurred"), modifier = Modifier.fillMaxSize())
-                                    else if (authorGrid) Box(contentAlignment = Alignment.Center) {
-                                        Icon(painterResource(R.drawable.settings_video), contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .45f))
-                                    }
-                                }
+                                WorkCoverBox(
+                                    images = images,
+                                    url = url,
+                                    title = title,
+                                    kind = if (authorGrid) "video" else kind,
+                                    prefs = prefs,
+                                    aspect = aspect,
+                                    sourceBlurred = row.optBoolean("coverBlurred"),
+                                    live = !authorGrid && live,
+                                    duration = duration,
+                                    badge = badge,
+                                    overlayTitle = false,
+                                )
                                 if (authorGrid) {
                                     Spacer(Modifier.height(6.dp))
-                                    RemoteText(title, linkTranslation, prefs,
-                                        MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Serif), maxLines = 2)
-                                } else Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 2,
-                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                    RemoteText(
+                                        title,
+                                        linkTranslation,
+                                        prefs,
+                                        MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Serif),
+                                        maxLines = 2,
+                                    )
+                                } else if (!live) {
+                                    Spacer(Modifier.height(5.dp))
+                                    val titleStyle = if (columns >= 3) {
+                                        MaterialTheme.typography.bodySmall
+                                    } else {
+                                        MaterialTheme.typography.bodyMedium
+                                    }
+                                    Text(
+                                        text = title,
+                                        style = titleStyle.copy(fontFamily = FontFamily.Serif),
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val meta = workMetadataSummary(row, prefs)
+                                    if (meta.isNotEmpty()) {
+                                        Text(
+                                            text = meta,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
                             }
                         }
                         repeat(columns - group.size) { Spacer(Modifier.weight(1f)) }
@@ -877,18 +1064,38 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
                 val allowed=(!ranking || boardKind!="seller") && (if(searchRank)keyword.isNotBlank() else key.isNotEmpty() && (postTarget!=null || metadata || short || capabilities.optBoolean("detail")))
                 val open={if(searchRank){if(openChartSearch!=null)openChartSearch(keyword) else rankingQuery=keyword} else select(JSONObject(item.toString()).put("id",key))}
                 if(site.optString("type")=="article" && !ranking) {
-                    Column(Modifier.fillMaxWidth().combinedClickable(
-                        enabled=allowed,onClick=open,onLongClick={
-                            articleMenu=JSONObject(item.toString()).put("mediaKind","article").put("contentDomain",site.getString("category"))
-                        }).padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
-                        Text(item.optString("title"),style=MaterialTheme.typography.titleMedium,fontFamily=FontFamily.Serif)
-                        item.optString("uploaded").takeIf{it.isNotBlank()}?.let{Text(it,style=MaterialTheme.typography.bodySmall)}
-                        item.optString("cover").takeIf{it.startsWith("https://")}?.let{url->
-                            val aspect=item.optDouble("coverAspect",16.0/9.0).takeIf{it.isFinite()} ?: 16.0/9.0
-                            OnlinePicture(images,url,item.optString("title"),prefs,cover=true,sourceBlurred=item.optBoolean("coverBlurred"),
-                                modifier=Modifier.fillMaxWidth().aspectRatio(aspect.coerceIn(1.0,2.0).toFloat()))
+                    Column(
+                        modifier = Modifier.fillMaxWidth().combinedClickable(
+                            enabled = allowed,
+                            onClick = open,
+                            onLongClick = {
+                                articleMenu = JSONObject(item.toString()).put("mediaKind", "article").put("contentDomain", site.getString("category"))
+                            },
+                        ).padding(horizontal = ParkGap.page, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(item.optString("title"), style = MaterialTheme.typography.titleMedium, fontFamily = FontFamily.Serif)
+                        item.optString("uploaded").takeIf { it.isNotBlank() }?.let {
+                            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        item.optString("cover").takeIf { it.startsWith("https://") }?.let { url ->
+                            val aspect = item.optDouble("coverAspect", 16.0 / 9.0).takeIf { it.isFinite() } ?: 16.0 / 9.0
+                            val shape = RoundedCornerShape(ParkRadii.small)
+                            OnlinePicture(
+                                images, url, item.optString("title"), prefs, cover = true,
+                                sourceBlurred = item.optBoolean("coverBlurred"),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(aspect.coerceIn(1.0, 2.0).toFloat())
+                                    .clip(shape)
+                                    .border(coverBorderStroke(MaterialTheme.colorScheme), shape),
+                            )
                         }
                     }
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = ParkGap.page),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                    )
                 } else if(ranking) key(key,item.optString("rank"),item.optString("title")) {
                     RankingResultRow(item,site,prefs,images,allowed,searchRank,open,
                         chartDetails?.takeIf {boardKind=="work"}?.let{details->{details(item)}})
@@ -899,7 +1106,13 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
                     } }} else null,
                     trailingContent=if(chartDetails!=null && boardKind=="work") {{TextButton(onClick={chartDetails(item)}){Text(prefs.tr("详情"))}}} else null,
                     leadingContent=item.optString("cover").takeIf { it.startsWith("https://") }?.let { url ->
-                        { OnlinePicture(images,url,item.optString("title"),prefs,cover=true,sourceBlurred=item.optBoolean("coverBlurred"),modifier=Modifier.size(60.dp,80.dp)) }
+                        {
+                            val aspect = itemCoverAspect(item, kind, category)
+                            val thumbModifier = (if (aspect > 1f) Modifier.size(96.dp, 54.dp) else Modifier.size(56.dp, 80.dp))
+                                .clip(RoundedCornerShape(8.dp))
+                                .border(coverBorderStroke(MaterialTheme.colorScheme), RoundedCornerShape(8.dp))
+                            OnlinePicture(images, url, item.optString("title"), prefs, cover = true, sourceBlurred = item.optBoolean("coverBlurred"), modifier = thumbModifier)
+                        }
                     },
                     modifier=Modifier.clickable(enabled=allowed,onClick=open))
             }

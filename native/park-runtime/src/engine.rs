@@ -20,6 +20,14 @@ pub enum Error {
     Unsupported,
     #[error("NETWORK")]
     Network,
+    #[error("NETWORK")]
+    Connection,
+    #[error("NETWORK")]
+    Dns,
+    #[error("NETWORK")]
+    ReceiveTimeout,
+    #[error("LIMIT")]
+    Limit,
     #[error("BLOCKED")]
     Blocked,
     #[error("STORAGE")]
@@ -136,6 +144,7 @@ pub struct SourceRuntime {
     timers: Persistent<Function<'static>>,
     reusable: bool,
     context: Context,
+    runtime: Runtime,
     active: Rc<RefCell<Invocation>>,
     key: String,
     manifest: Value,
@@ -211,8 +220,12 @@ impl SourceRuntime {
         let key = expected.unwrap_or("");
         let lease = crate::pool::EngineLease::acquire(&call)?;
         let runtime = Runtime::new().map_err(|_| Error::Script)?;
-        runtime.set_memory_limit(64 * 1024 * 1024);
-        runtime.set_max_stack_size(1024 * 1024);
+        runtime.set_memory_limit(if install.is_some() {
+            384 * 1024 * 1024
+        } else {
+            96 * 1024 * 1024
+        });
+        runtime.set_max_stack_size(2 * 1024 * 1024);
         let active = Rc::new(RefCell::new(call));
         let interrupt = active.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || interrupt.borrow().check().is_err())));
@@ -231,7 +244,15 @@ impl SourceRuntime {
                 });
                 match response {
                     Ok(value) => json!({"ok": true,"value":value}),
-                    Err(error) => json!({"ok":false,"code":error.to_string()})
+                    Err(error) => {
+                        let reason = match error {
+                            Error::Connection => Some("CONNECTION"),
+                            Error::Dns => Some("DNS"),
+                            Error::ReceiveTimeout => Some("RECEIVE_TIMEOUT"),
+                            _ => None,
+                        };
+                        json!({"ok":false,"code":error.to_string(),"diagnostics":reason.map(|reason| json!({"reason":reason}))})
+                    }
                 }.to_string()
             };
             global.set("parkHostCall",Function::new(ctx.clone(),dispatch)?)?;
@@ -267,7 +288,10 @@ impl SourceRuntime {
         });
         active.borrow().check()?;
         let (value, timers) = result.map_err(|_| Error::Script)?;
-        let manifest: Value = serde_json::from_str(&value).map_err(|_| Error::Script)?;
+        let mut manifest: Value = serde_json::from_str(&value).map_err(|_| Error::Script)?;
+        if manifest["domains"].as_array().is_some_and(Vec::is_empty) {
+            manifest["domains"] = json!(park_storage::cookies::declared_domains(&manifest));
+        }
         let key = manifest["key"]
             .as_str()
             .filter(|k| crate::source_key(k) && expected.is_none_or(|e| e == *k))
@@ -277,6 +301,7 @@ impl SourceRuntime {
             timers,
             reusable: true,
             context,
+            runtime,
             active,
             key,
             manifest,
@@ -340,11 +365,70 @@ impl SourceRuntime {
             )
         });
         self.reusable = outcome.is_ok() && call.check().is_ok();
+        // 大页面 DOM（如超多空分片节点）解析后及时回收堆内存，避免常驻实例占满缓存。
+        if self.reusable && self.runtime.memory_usage().malloc_size > 32 * 1024 * 1024 {
+            self.runtime.run_gc();
+        }
         call.check()?;
         outcome.map(|_| ()).map_err(|_| Error::Storage)
     }
 
     pub fn close(mut self, call: Invocation) -> Result<(), Error> {
         self.flush(call)
+    }
+
+    pub(crate) fn is_reusable(&self) -> bool {
+        self.reusable
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_dense_html_without_oom() {
+        let polyfills = std::fs::read_to_string("../../clients/web/assets/runtime/polyfills.js")
+            .expect("polyfills.js");
+        let mut html = String::from("<!doctype html><html><body>");
+        for i in 0..70000 {
+            html.push_str(&format!(r#"<div class="pageList" data-pageNo="{i}"></div> "#));
+        }
+        html.push_str(r#"<div class="product-list-title"><a href="/tora_r/ec/item/040031000001/">Title</a></div></body></html>"#);
+        struct Cap(String);
+        impl Capabilities for Cap {
+            fn call(&self, _: &str, op: &str, _: Value, _: &Invocation) -> Result<Value, Error> {
+                if op == "persist" {
+                    return Ok(Value::Null);
+                }
+                Ok(json!({"status":200,"url":"https://ec.toranoana.jp/","headers":{"content-type":"text/html"},"body":self.0}))
+            }
+        }
+        let script = r#"Park.register({
+            key: 't', name: 't', version: '0.0.1', homepage: 'https://ec.toranoana.jp/', domains: ['toranoana.jp'],
+            feeds: [{ key: 'a', label: 'a' }],
+            async feed() {
+                const res = await this.http.get('https://ec.toranoana.jp/');
+                const doc = Park.html.parse(res.body);
+                return { count: doc.querySelectorAll('.product-list-title a[href]').length };
+            }
+        });"#;
+        let mut eng = SourceRuntime::open(
+            "t",
+            script,
+            &polyfills,
+            &json!({"data":{},"settings":{}}),
+            Rc::new(Cap(html)),
+            Invocation::new(Duration::from_secs(60)),
+            false,
+        )
+        .unwrap();
+        let out = eng
+            .invoke("feed", &[json!("a"), json!({})], Invocation::new(Duration::from_secs(60)))
+            .unwrap();
+        assert_eq!(out["ok"], true, "unexpected failure: {out}");
+        assert_eq!(out["value"]["count"], 1);
+        eng.flush(Invocation::new(Duration::from_secs(10))).unwrap();
+        assert!(eng.runtime.memory_usage().malloc_size < 32 * 1024 * 1024);
     }
 }

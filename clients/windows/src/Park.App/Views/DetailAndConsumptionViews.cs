@@ -15,6 +15,7 @@ using Park.Core.Configuration;
 using Park.Core.Localization;
 using Park.Core.Models;
 using Park.Library;
+using NoteEntry = Park.Native.Bindings.NovelNote;
 using Windows.Media.Core;
 using Windows.Media.SpeechSynthesis;
 using Windows.Storage.Streams;
@@ -103,7 +104,7 @@ public static class WorkDetailAndReadersViews
                     coverBox.Children.Add(phIcon);
                     coverBox.Children.Add(coverImg);
                     if (!string.IsNullOrEmpty(detail.Item.Cover))
-                        _ = WorkCardBuilder.LoadCoverIntoImageAsync(srcRec?.Manifest, detail.Item.Cover, coverImg, phIcon);
+                        WorkCardBuilder.BindCover(srcRec?.Manifest,detail.Item.Cover,coverImg,phIcon,detail.Item.CoverBlurred);
                     heroGrid.Children.Add(coverBox);
 
                     var rightCol = new StackPanel { Spacing = 14 };
@@ -180,6 +181,30 @@ public static class WorkDetailAndReadersViews
                         finally { favBtn.IsEnabled = true; }
                     };
                     actionRow.Children.Add(favBtn);
+                    if (detail.Chapters is { Count: > 0 } && detail.CanSubscribeWork)
+                    {
+                        var subscribe=ParkKit.TonalButton(L.Tr("订阅作品更新"));
+                        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(subscribe,L.Tr("订阅作品更新"));
+                        CancellationTokenSource? saving=null;
+                        subscribe.Unloaded+=(_,_)=>saving?.Cancel();
+                        subscribe.Click+=async (_,_) => {
+                            if(saving is not null)return;
+                            using var request=new CancellationTokenSource();saving=request;subscribe.IsEnabled=false;
+                            try {
+                                var app=AppHost.Instance;
+                                var result=await DetailSubscriptions.SaveAsync(app.Database,detail.Item.Source,"work",detail.Item.Id,
+                                    detail.Item.Title,app.Sources.NormalizeSubscriptionAsync,request.Token);
+                                if(!request.IsCancellationRequested){
+                                    favoriteStatus.Text=result.Added?L.Tr("已添加更新订阅"):L.Tr("该订阅目标已存在");
+                                    favoriteStatus.Visibility=Visibility.Visible;
+                                }
+                            }
+                            catch(OperationCanceledException) when(request.IsCancellationRequested){ }
+                            catch(Exception){if(subscribe.IsLoaded)FavoriteError();}
+                            finally{saving=null;subscribe.IsEnabled=true;}
+                        };
+                        actionRow.Children.Add(subscribe);
+                    }
 
                     bool descending = false;
                     var capabilities = srcRec?.Manifest.Capabilities;
@@ -235,6 +260,7 @@ public static class WorkDetailAndReadersViews
                     }
 
                     var tagUpdates = new List<Action<Dictionary<(string,string),string>>>();
+                    if(DetailTagSearch.Create(detail,(source,keyword,filters)=>hostWindow.OpenSource(source,keyword,filters,returnView:stageHost),tagLabels) is { } multiTag)rightCol.Children.Add(multiTag);
                     // Namespaced ActionTags
                     foreach (var group in detail.TagGroups)
                     {
@@ -465,6 +491,9 @@ public static class WorkDetailAndReadersViews
                                 var target = await AppHost.Instance.Sources.ResolveContentLinkAsync(detail.Item.Source, address, request.Token, ReviewSection);
                                 request.Token.ThrowIfCancellationRequested();
                                 if (target.Kind == "search") hostWindow.OpenSource(target.Source, link: target.Target, returnView: stageHost);
+                                else if (target.Kind == "author-playlist" && control is not null)
+                                    hostWindow.NavigatePrimary(() => AuthorPlaylistViews.Author(hostWindow,target.Source,target.Target,label),true,stageHost);
+                                else if (target.Kind == "author-playlist") hostWindow.OpenSource(target.Source,link:target.Target,returnView:stageHost);
                                 else if (target.Kind == "work")
                                     hostWindow.OpenWork(WorkItem.FromJson(target.Source, new System.Text.Json.Nodes.JsonObject { ["id"] = target.Target, ["title"] = label }), returnView: stageHost);
                                 else if (!await Launcher.LaunchUriAsync(new Uri(target.Target))) throw new InvalidOperationException();
@@ -913,7 +942,8 @@ public static class WorkDetailAndReadersViews
                     return File.OpenRead(path).AsRandomAccessStream();
                 }, lifetime.Token);
             }
-            var bytes = await AppHost.Instance.Images.FetchComicPageAsync(srcManifest, page, lifetime.Token);
+            var bytes = await AppHost.Instance.Images.FetchComicPageAsync(srcManifest, page, lifetime.Token,
+                (retry, token) => AppHost.Instance.Sources.ResolveComicPageAsync(item.Source, item.Id, chapterId, page, retry, token));
             return new MemoryStream(bytes, writable: false).AsRandomAccessStream();
         }
 
@@ -1196,11 +1226,109 @@ public static class WorkDetailAndReadersViews
         };
     }
 
+    private static async Task ShowNovelTypographyAsync(FrameworkElement anchor, Action redraw)
+    {
+        var prefs = AppSettings.Instance;
+        var fields = new StackPanel { Spacing = 10 };
+        var families = new[] { "system", "serif", "monospace" };
+        var font = new ComboBox { Header = L.Tr("字体"),
+            ItemsSource = new[] { L.Tr("系统字体"), L.Tr("衬线字体"), L.Tr("等宽字体") },
+            SelectedIndex = Math.Max(0, Array.IndexOf(families, prefs.NovelFont)) };
+        fields.Children.Add(font);
+        NumberBox Number(string label, double value, double min, double max, double step)
+        {
+            var box = new NumberBox { Header = L.Tr(label), Value = value, Minimum = min, Maximum = max,
+                SmallChange = step, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline };
+            fields.Children.Add(box);
+            return box;
+        }
+        CheckBox Check(string label, bool value)
+        {
+            var toggle = new CheckBox { Content = L.Tr(label), IsChecked = value };
+            fields.Children.Add(toggle);
+            return toggle;
+        }
+        var size = Number("字号", prefs.NovelFontSize, 12, 42, 1);
+        var line = Number("行距", prefs.NovelLineHeight, 1.2, 2.8, .1);
+        var letter = Number("字距", prefs.NovelLetterSpacing, 0, 4, .25);
+        var margin = Number("页边距", prefs.NovelMargin, 8, 48, 1);
+        var gap = Number("段间距", prefs.NovelParagraphGap, 0, 36, 1);
+        var bold = Check("粗体", prefs.NovelBold);
+        var justify = Check("两端对齐", prefs.NovelJustify);
+        var indent = Check("首行缩进", prefs.NovelIndent);
+        var awake = Check("阅读时保持屏幕常亮", prefs.NovelKeepScreenOn);
+        var feedback = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        fields.Children.Add(feedback);
+        var dialog = new ContentDialog { XamlRoot = anchor.XamlRoot, Title = L.Tr("阅读设置"),
+            Content = new ScrollViewer { Content = fields, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                MaxHeight = Math.Max(180, anchor.ActualHeight * .65) },
+            PrimaryButtonText = L.Tr("保存"), CloseButtonText = L.Tr("取消") };
+        dialog.PrimaryButtonClick += async (_, args) =>
+        {
+            var deferral = args.GetDeferral();
+            try
+            {
+                if (font.SelectedIndex < 0 || !new[] { size, line, letter, margin, gap }.All(box => double.IsFinite(box.Value)))
+                {
+                    args.Cancel = true;
+                    return;
+                }
+                prefs.NovelFont = families[font.SelectedIndex];
+                prefs.NovelFontSize = (int)Math.Round(size.Value);
+                prefs.NovelLineHeight = line.Value;
+                prefs.NovelLetterSpacing = letter.Value;
+                prefs.NovelMargin = margin.Value;
+                prefs.NovelParagraphGap = gap.Value;
+                prefs.NovelBold = bold.IsChecked == true;
+                prefs.NovelJustify = justify.IsChecked == true;
+                prefs.NovelIndent = indent.IsChecked == true;
+                prefs.NovelKeepScreenOn = awake.IsChecked == true;
+                await prefs.FlushAsync();
+                redraw();
+            }
+            catch (Exception) { args.Cancel = true; feedback.Text = L.Tr("保存失败，请重试"); }
+            finally { deferral.Complete(); }
+        };
+        await dialog.ShowAsync();
+    }
+
+    private sealed record NovelChoice(string Label, int Index);
+
+    private static async Task<int?> ChooseNovelLocationAsync(FrameworkElement owner, string title, string prompt,
+        bool allowReverse, Func<string, bool, IEnumerable<NovelChoice>> options)
+    {
+        var query = new TextBox { Header = L.Tr(prompt) };
+        var reverse = new CheckBox { Content = L.Tr("倒序"), Visibility = allowReverse ? Visibility.Visible : Visibility.Collapsed };
+        var list = new ListView { DisplayMemberPath = nameof(NovelChoice.Label), IsItemClickEnabled = true,
+            MaxHeight = Math.Clamp(owner.ActualHeight * .45, 120, 440) };
+        var empty = new TextBlock { Text = L.Tr("没有结果") };
+        var body = new StackPanel { Spacing = 8 };
+        foreach (var control in new UIElement[] { query, reverse, list, empty }) body.Children.Add(control);
+        var dialog = new ContentDialog { XamlRoot = owner.XamlRoot, Title = L.Tr(title), Content = body,
+            PrimaryButtonText = L.Tr("打开"), CloseButtonText = L.Tr("取消"), IsPrimaryButtonEnabled = false };
+        int? selected = null;
+        void Filter()
+        {
+            var items = options(query.Text.Trim(), reverse.IsChecked == true).ToArray();
+            list.ItemsSource = items;
+            dialog.IsPrimaryButtonEnabled = false;
+            empty.Visibility = items.Length == 0 && query.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+        query.TextChanged += (_, _) => Filter();
+        reverse.Click += (_, _) => Filter();
+        list.SelectionChanged += (_, _) => dialog.IsPrimaryButtonEnabled = list.SelectedItem is NovelChoice;
+        list.ItemClick += (_, e) => { selected = ((NovelChoice)e.ClickedItem).Index; dialog.Hide(); };
+        dialog.PrimaryButtonClick += (_, _) => selected = (list.SelectedItem as NovelChoice)?.Index;
+        Filter();
+        await dialog.ShowAsync();
+        return selected;
+    }
+
     public static FrameworkElement CreateNovelReaderView(
         WorkDetail detail,
         string chapterId,
         string chapterTitle,
-        MainWindow hostWindow)
+        MainWindow hostWindow, int? requestedOffset = null)
     {
         var c = ParkTheme.Current;
         var twoCol = AppSettings.Instance.NovelTwoColumn;
@@ -1214,14 +1342,19 @@ public static class WorkDetailAndReadersViews
 
         var toolbar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
         var colToggle = ParkKit.TonalButton(twoCol ? L.Tr("双栏书页") : L.Tr("单栏限宽"), "\uE8FD");
+        var typeButton = ParkKit.TonalButton(L.Tr("阅读设置"), "\uE8D2");
+        var aids = ParkKit.TonalButton(L.Tr("阅读辅助"), "\uE712");
         var ttsBtn = ParkKit.TonalButton(L.Tr("朗读本章"), "\uE767");
         outer.RefreshLabels = () =>
         {
             ParkKit.SetTonalButtonLabel(colToggle, L.Tr(twoCol ? "双栏书页" : "单栏限宽"));
+            ParkKit.SetTonalButtonLabel(typeButton, L.Tr("阅读设置"));
             ParkKit.SetTonalButtonLabel(ttsBtn, L.Tr("朗读本章"));
         };
         toolbar.Children.Add(ParkKit.SerifHeader(chapterTitle, 20));
         toolbar.Children.Add(colToggle);
+        toolbar.Children.Add(typeButton);
+        toolbar.Children.Add(aids);
         toolbar.Children.Add(ttsBtn);
         toolbar.Children.Add(ttsAudioHost);
         outer.Children.Add(toolbar);
@@ -1239,10 +1372,34 @@ public static class WorkDetailAndReadersViews
 
         TextChapterData? loadedText = null;
 
+        void SyncNovelDisplayRequest()
+        {
+            if (outer.IsLoaded && loadedText is not null && hostWindow.IsActiveWindow && !hostWindow.IsGated && AppSettings.Instance.NovelKeepScreenOn)
+                outer.DisplayRequest ??= ReadingDisplayRequest.Acquire(L.Tr("阅读时保持屏幕常亮"));
+            else
+            {
+                outer.DisplayRequest?.Dispose();
+                outer.DisplayRequest = null;
+            }
+        }
+        void NovelActivation(object sender, WindowActivatedEventArgs args) => SyncNovelDisplayRequest();
+        void NovelPreference(SettingsDomain domain, string key)
+        {
+            if (key == "novelKeepScreenOn") outer.DispatcherQueue.TryEnqueue(SyncNovelDisplayRequest);
+        }
+        outer.Loaded += (_, _) =>
+        {
+            hostWindow.Activated += NovelActivation;
+            AppSettings.Instance.Changed += NovelPreference;
+            SyncNovelDisplayRequest();
+        };
+
         int sourceOffset = 0;
         void RenderNovel()
         {
             if (loadedText is null) return;
+            var margin = AppSettings.Instance.NovelMargin;
+            bodyHost.Padding = new Thickness(margin, 26, margin, 26);
             var length = loadedText.FullText.Length;
             bodyHost.Child = new NovelTextView(loadedText, twoCol, sourceOffset, updated =>
             {
@@ -1252,6 +1409,143 @@ public static class WorkDetailAndReadersViews
             });
         }
 
+        var lifetime = new CancellationTokenSource();
+        var token = lifetime.Token;
+        var chapterMenu = new MenuFlyout();
+        aids.Flyout = chapterMenu;
+        var chapters = detail.Chapters ?? ChapterInfo.ReadDirectory(detail.Item.RawJson) ?? [];
+        var chapterIndex = chapters.ToList().FindIndex(c => c.Id == chapterId);
+        void AddNovelAction(string label, Func<Task> action, bool enabled = true)
+        {
+            var item = new MenuFlyoutItem { Text = L.Tr(label), IsEnabled = enabled };
+            item.Click += async (_, _) =>
+            {
+                try { await action(); }
+                catch (Exception)
+                {
+                    if (!outer.IsLoaded || outer.XamlRoot is null) return;
+                    await new ContentDialog { XamlRoot = outer.XamlRoot, Title = L.Tr("保存失败，请重试"),
+                        CloseButtonText = L.Tr("关闭") }.ShowAsync();
+                }
+            };
+            chapterMenu.Items.Add(item);
+        }
+        async Task SeekNovel(int offset)
+        {
+            if (loadedText is null) return;
+            int length = loadedText.FullText.Length;
+            await AppHost.Instance.Library.RecordReadingProgressAsync(detail.Item, chapterId, chapterTitle,
+                offset, length + 1, offset == length);
+            if (!outer.IsLoaded) return;
+            sourceOffset = offset;
+            RenderNovel();
+        }
+        void OpenNovel(int at)
+        {
+            if (at == chapterIndex || !outer.IsLoaded) return;
+            var chapter = chapters[at];
+            hostWindow.NavigatePrimary(() => CreateNovelReaderView(detail, chapter.Id, chapter.Title, hostWindow), recordHistory: false);
+        }
+        AddNovelAction("章节目录", async () =>
+        {
+            var choices = chapters.Select((ch, at) => new NovelChoice(ch.Title, at));
+            var at = await ChooseNovelLocationAsync(outer, "章节目录", "搜索章节", true, (query, reverse) =>
+                (reverse ? choices.Reverse() : choices).Where(x => x.Label.Contains(query, StringComparison.OrdinalIgnoreCase)));
+            if (at is int index) OpenNovel(index);
+        }, chapters.Count > 0);
+        AddNovelAction("上一章", () => { OpenNovel(chapterIndex - 1); return Task.CompletedTask; }, chapterIndex > 0);
+        AddNovelAction("下一章", () => { OpenNovel(chapterIndex + 1); return Task.CompletedTask; }, chapterIndex >= 0 && chapterIndex + 1 < chapters.Count);
+        AddNovelAction("本章搜索", async () =>
+        {
+            if (loadedText is null) return;
+            var text = loadedText.FullText;
+            IEnumerable<NovelChoice> Matches(string term, bool reverse) =>
+                NovelSearch.Find(text, term).Select(hit => new NovelChoice(hit.Preview, hit.Offset));
+            var match = await ChooseNovelLocationAsync(outer, "本章搜索", "搜索正文", false, Matches);
+            if (match is int at && outer.IsLoaded) await SeekNovel(at);
+        });
+        AddNovelAction("标记本章已读", async () => { if (loadedText != null) await SeekNovel(loadedText.FullText.Length); });
+
+        async Task WriteNote(NoteEntry entry, long? previous, bool remove = false)
+        {
+            if (token.IsCancellationRequested || !outer.IsLoaded) return;
+            var key = new Park.Native.Bindings.ChapterKey(detail.Item.Source, detail.Item.Id, entry.ChapterId);
+            await AppHost.Instance.Database.ChangeNovelNoteAsync(key, entry, previous, remove, token);
+        }
+        async Task EditNote(NoteEntry entry, long? previous)
+        {
+            var field = new TextBox { Header = L.Tr("备注"), Text = entry.Note, AcceptsReturn = true,
+                TextWrapping = TextWrapping.Wrap, MaxLength = 20000 };
+            var dialog = new ContentDialog { XamlRoot = outer.XamlRoot, Title = L.Tr(previous.HasValue ? "编辑" : "备注"),
+                Content = field, PrimaryButtonText = L.Tr("保存"), CloseButtonText = L.Tr("取消") };
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+                await WriteNote(entry with { Note = field.Text,
+                        Time = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), (previous ?? 0) + 1) }, previous);
+        }
+        async Task CreateNote(bool bookmark)
+        {
+            if (loadedText is null || bodyHost.Child is not NovelTextView view) return;
+            var range = bookmark ? (sourceOffset, "") : view.SelectedRange();
+            if (range is not { } selected)
+            {
+                await new ContentDialog { XamlRoot = outer.XamlRoot, Title = L.Tr("添加标注"),
+                    Content = L.Tr("请先选择正文中的文字。"), CloseButtonText = L.Tr("关闭") }.ShowAsync();
+                return;
+            }
+            await EditNote(new NoteEntry(Guid.NewGuid().ToString(), detail.Item.Source + ":" + detail.Item.Id,
+                chapterId, selected.Item1, selected.Item2, "", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), null);
+        }
+        AddNovelAction("添加书签", () => CreateNote(true));
+        AddNovelAction("添加标注", () => CreateNote(false));
+        AddNovelAction("书签与标注", async () =>
+        {
+            var entries = await AppHost.Instance.Database.NovelWorkNotesAsync(detail.Item.Source, detail.Item.Id, token);
+            if (!outer.IsLoaded) return;
+            var list = new ListView { MaxHeight = 360, SelectionMode = ListViewSelectionMode.Single };
+            foreach (var entry in entries)
+            {
+                var title = chapters.FirstOrDefault(ch => ch.Id == entry.ChapterId)?.Title ?? entry.ChapterId;
+                list.Items.Add(new ListViewItem { Tag = entry, Content = new TextBlock {
+                    Text = $"{title} · {entry.Offset} {entry.Quote} {entry.Note}".TrimEnd(),
+                    MaxLines = 3, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis } });
+            }
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            var edit = new Button { Content = L.Tr("编辑"), IsEnabled = false };
+            var delete = new Button { Content = L.Tr("删除"), IsEnabled = false };
+            actions.Children.Add(edit); actions.Children.Add(delete);
+            var panel = new StackPanel { Spacing = 8 };
+            if (entries.Length == 0) panel.Children.Add(new TextBlock { Text = L.Tr("暂无书签与标注") });
+            else { panel.Children.Add(list); panel.Children.Add(actions); }
+            var dialog = new ContentDialog { XamlRoot = outer.XamlRoot, Title = L.Tr("书签与标注"), Content = panel,
+                PrimaryButtonText = L.Tr("打开"), IsPrimaryButtonEnabled = false, CloseButtonText = L.Tr("关闭") };
+            list.SelectionChanged += (_, _) => edit.IsEnabled = delete.IsEnabled = dialog.IsPrimaryButtonEnabled = list.SelectedItem != null;
+            bool editing = false, removing = false;
+            edit.Click += (_, _) => { editing = true; dialog.Hide(); };
+            delete.Click += (_, _) => { removing = true; dialog.Hide(); };
+            var result = await dialog.ShowAsync();
+            if (!outer.IsLoaded || (list.SelectedItem as ListViewItem)?.Tag is not NoteEntry selected) return;
+            if (editing) await EditNote(selected, selected.Time);
+            else if (removing)
+            {
+                var confirm = new ContentDialog { XamlRoot = outer.XamlRoot, Title = L.Tr("删除"),
+                    Content = selected.Quote.Length > 0 ? selected.Quote : selected.Note,
+                    PrimaryButtonText = L.Tr("删除"), CloseButtonText = L.Tr("取消") };
+                if (await confirm.ShowAsync() == ContentDialogResult.Primary) await WriteNote(selected, selected.Time, true);
+            }
+            else if (result == ContentDialogResult.Primary)
+            {
+                var ch = chapters.FirstOrDefault(c => c.Id == selected.ChapterId);
+                if (ch == null)
+                    await new ContentDialog { XamlRoot = outer.XamlRoot, Title = L.Tr("章节已不在当前目录中"),
+                        CloseButtonText = L.Tr("关闭") }.ShowAsync();
+                else if (ch.Id == chapterId && loadedText != null)
+                    await SeekNovel((int)Math.Clamp(selected.Offset, 0, loadedText.FullText.Length));
+                else hostWindow.NavigatePrimary(() => CreateNovelReaderView(detail, ch.Id, ch.Title, hostWindow,
+                    (int)Math.Clamp(selected.Offset, 0, int.MaxValue)), recordHistory: false);
+            }
+        });
+
+        typeButton.Click += async (_, _) => await ShowNovelTypographyAsync(outer, RenderNovel);
         colToggle.Click += (_, _) =>
         {
             twoCol = !twoCol;
@@ -1282,10 +1576,12 @@ public static class WorkDetailAndReadersViews
             catch { /* TTS voice unavailable on stripped OS */ }
         };
 
-        var lifetime = new CancellationTokenSource();
-        var token = lifetime.Token;
         outer.Unloaded += (_, _) =>
         {
+            hostWindow.Activated -= NovelActivation;
+            AppSettings.Instance.Changed -= NovelPreference;
+            outer.DisplayRequest?.Dispose();
+            outer.DisplayRequest = null;
             lifetime.Cancel();
             synth?.Dispose();
             synth = null;
@@ -1303,16 +1599,24 @@ public static class WorkDetailAndReadersViews
                 token.ThrowIfCancellationRequested();
                 if (positions.TryGetValue(chapterId, out var existing) && (existing.ProgressUpdatedAt != null || existing.PageCount > 0))
                     sourceOffset = Math.Clamp(existing.LastPage, 0, data.FullText.Length);
-                else
-                    await host.Library.RecordReadingProgressAsync(detail.Item, chapterId, chapterTitle, 0, data.FullText.Length + 1, false, token);
+                if (requestedOffset is int anchor) sourceOffset = Math.Clamp(anchor, 0, data.FullText.Length);
+                await host.Library.RecordReadingProgressAsync(detail.Item, chapterId, chapterTitle, sourceOffset,
+                    data.FullText.Length + 1, existing?.Read == true || (sourceOffset > 0 && sourceOffset == data.FullText.Length), token);
                 token.ThrowIfCancellationRequested();
                 loadedText = data;
                 RenderNovel();
+                SyncNovelDisplayRequest();
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-            catch (Exception ex)
+            catch (Exception)
             {
-                if (!token.IsCancellationRequested) bodyHost.Child = ParkKit.EmptyState("\uE783", ex.Message, chapterTitle);
+                if (token.IsCancellationRequested) return;
+                var failure = new StackPanel { Spacing = 8 };
+                failure.Children.Add(ParkKit.EmptyState("\uE783", L.Tr("加载失败"), chapterTitle));
+                var retry = ParkKit.TonalButton(L.Tr("重试"));
+                retry.Click += async (_, _) => { retry.IsEnabled = false; await LoadNovel(); };
+                failure.Children.Add(retry);
+                bodyHost.Child = failure;
             }
         }
 
@@ -1324,7 +1628,8 @@ public static class WorkDetailAndReadersViews
         string episodeId,
         string episodeTitle,
         int startPositionSec,
-        MainWindow hostWindow, bool offline = false)
+        MainWindow hostWindow, bool offline = false, AppSettings.PlaybackHistoryScope? queueScope = null,
+        Action<FrameworkElement>? replaceEpisode = null)
     {
         var c = ParkTheme.Current;
         var rootGrid = new ReaderSurface { ColumnSpacing = 18, Padding = new Thickness(20, 14, 20, 20), IsTabStop = true };
@@ -1382,8 +1687,12 @@ public static class WorkDetailAndReadersViews
                     {
                         var progress = await AppHost.Instance.Library.GetChapterProgressAsync(detail.Item.Source, detail.Item.Id);
                         if (rootGrid.IsLoaded)
-                            hostWindow.NavigatePrimary(() => CreateMediaPlayerView(detail, captured.Id, captured.Title,
-                                progress.GetValueOrDefault(captured.Id)?.Position ?? 0, hostWindow, offline), recordHistory: false);
+                        {
+                            FrameworkElement Create() => CreateMediaPlayerView(detail, captured.Id, captured.Title,
+                                progress.GetValueOrDefault(captured.Id)?.Position ?? 0, hostWindow, offline, queueScope, replaceEpisode);
+                            if (replaceEpisode is null) hostWindow.NavigatePrimary(Create, recordHistory: false);
+                            else replaceEpisode(Create());
+                        }
                     }
                     catch (Exception error) { Park.Core.Diagnostics.AppLog.Instance.Error(error, action: "videos"); }
                 });
@@ -1399,6 +1708,7 @@ public static class WorkDetailAndReadersViews
         rootGrid.Children.Add(epSidebar);
 
         Park.Native.VideoPlayback? playback = null;
+        var historyScope = queueScope ?? AppSettings.Instance.BeginPlaybackHistory();
         double savedPlaybackRate = 1.0;
         uint? speedPointer = null;
 
@@ -1471,6 +1781,35 @@ public static class WorkDetailAndReadersViews
 
         var cancellation = new CancellationTokenSource();
         var token = cancellation.Token;
+        var liveSource=!offline?AppHost.Instance.Sources.GetSource(detail.Item.Source):null;
+        var isLive=liveSource?.Manifest.Category=="live"&&liveSource.Manifest.Capabilities.Videos;
+        if(isLive){
+            var manager=AppHost.Instance.LiveCaptures;var button=ParkKit.TonalButton(L.Tr("开始录制"));var note=new TextBlock{VerticalAlignment=VerticalAlignment.Center,TextWrapping=TextWrapping.Wrap};
+            controlsBar.Children.Add(button);controlsBar.Children.Add(note);
+            var timer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(500)};bool changing=false;string? startedHere=null;
+            void Refresh(){
+                var mine=manager.FindRoom(detail.Item.Source,detail.Item.Id)!=null;
+                if(startedHere!=null&&!mine&&manager.Failed(startedHere))note.Text=L.Tr("录制失败，已保存已有内容");
+                ParkKit.SetTonalButtonLabel(button,L.Tr(mine?"停止录制":"开始录制"));button.IsEnabled=!changing&&(mine||playback?.OffersRecording==true);
+            }
+            timer.Tick+=(_,_)=>Refresh();rootGrid.Loaded+=(_,_)=>{Refresh();timer.Start();};rootGrid.Unloaded+=(_,_)=>timer.Stop();
+            button.Click+=async(_,_)=>{
+                if(changing||token.IsCancellationRequested)return;
+                changing=true;Refresh();
+                try{
+                    var job=manager.FindRoom(detail.Item.Source,detail.Item.Id);
+                    if(job!=null){if(await manager.StopAsync(job))note.Text=L.Tr("录制已完成");}
+                    else if(playback is {} selected){
+                        startedHere=await manager.StartAsync(detail.Item.Source,detail.Item.Id,
+                            ct=>selected.HasUnusedCaptureGrant?selected.CreateCaptureAsync(AppPaths.DatabaseFile,detail.Item.Title,AppSettings.Instance.DownloadDirectory,ct):
+                                AppHost.Instance.Sources.RenewLiveCaptureAsync(detail.Item,AppSettings.Instance.DownloadDirectory,ct),token);
+                        if(!token.IsCancellationRequested)note.Text=L.Tr("已开始录制，可在下载页管理");
+                    }
+                }catch(OperationCanceledException)when(token.IsCancellationRequested){}
+                catch{if(!token.IsCancellationRequested)note.Text=L.Tr("录制失败，已保存已有内容");}
+                finally{changing=false;if(!token.IsCancellationRequested)Refresh();}
+            };
+        }
         var opened = false;
         audio.Player.MediaOpened += (sender, _) => rootGrid.DispatcherQueue.TryEnqueue(() =>
         {
@@ -1486,7 +1825,7 @@ public static class WorkDetailAndReadersViews
             {
                 var posSec = (int)mp.PlaybackSession.Position.TotalSeconds;
                 var durSec = (int)mp.PlaybackSession.NaturalDuration.TotalSeconds;
-                Park.Core.Lifecycle.PendingDisposals.Instance.Add(AppHost.Instance.Library.RecordPlaybackPositionAsync(detail.Item, episodeId, episodeTitle, posSec, durSec, false));
+                Park.Core.Lifecycle.PendingDisposals.Instance.Add(AppHost.Instance.Library.RecordPlaybackPositionAsync(detail.Item, episodeId, episodeTitle, posSec, durSec, false, historyScope: historyScope));
             }
         }
         void PlaybackWindowActivity(object sender, WindowActivatedEventArgs e)

@@ -26,20 +26,50 @@ public sealed class ImagePipeline
     public static bool NeedsComicPageTransform(ChapterPage page) =>
         page.Transform is { Type: "unscramble-strips", Segments: > 1 };
 
-    public async Task<byte[]> FetchComicPageAsync(SourceManifest? source, ChapterPage page, CancellationToken ct)
+    public async Task<byte[]> FetchComicPageAsync(SourceManifest? source, ChapterPage page, CancellationToken ct,
+        Func<int, CancellationToken, Task<ChapterPage>>? resolve = null)
     {
-        if (string.IsNullOrWhiteSpace(page.Url)) throw new InvalidDataException();
-        var bytes = await FetchImageBytesAsync(source, page.Url, page.Headers, ct).ConfigureAwait(false);
-        return NeedsComicPageTransform(page)
-            ? await ComicPageImage.PrepareAsync(bytes, page.Transform!.Segments, ct).ConfigureAwait(false)
-            : bytes;
+        bool lazy = string.IsNullOrWhiteSpace(page.Url);
+        if (lazy && (page.Token is null || resolve is null)) throw new InvalidDataException();
+        int attempts = lazy ? 2 : 1;
+        for (int retry = 0; retry < attempts; retry++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                var actual = lazy ? await resolve!(retry, ct).ConfigureAwait(false) : page;
+                if (!Uri.TryCreate(actual.Url, UriKind.Absolute, out var primary)) throw new InvalidDataException();
+                var urls = new[] { primary.AbsoluteUri }.Concat(actual.Fallbacks).Distinct(StringComparer.Ordinal).ToArray();
+                for (int i = 0; i < urls.Length; i++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    try
+                    {
+                        if (!Uri.TryCreate(urls[i], UriKind.Absolute, out var next) || next.Scheme != Uri.UriSchemeHttps || next.UserInfo.Length != 0)
+                            throw new SourceError("BLOCKED", "无效的图片地址");
+                        bool anonymous = source is null || !PublicAddressValidator.HostInDomains(next.IdnHost, source.Domains) ||
+                            !StringComparer.OrdinalIgnoreCase.Equals(primary.GetLeftPart(UriPartial.Authority), next.GetLeftPart(UriPartial.Authority));
+                        var bytes = await FetchImageBytesAsync(source, urls[i], actual.Headers, ct, anonymous).ConfigureAwait(false);
+                        return NeedsComicPageTransform(actual)
+                            ? await ComicPageImage.PrepareAsync(bytes, actual.Transform!.Segments, ct).ConfigureAwait(false)
+                            : bytes;
+                    }
+                    catch (Exception e) when (i + 1 < urls.Length && Retryable(e) && !ct.IsCancellationRequested) { }
+                }
+            }
+            catch (Exception e) when (retry + 1 < attempts && Retryable(e) && !ct.IsCancellationRequested) { }
+        }
+        throw new InvalidDataException();
     }
+
+    private static bool Retryable(Exception error) => error is HttpRequestException or IOException or
+        SourceError { Code: "NETWORK" or "TIMEOUT" or "HTTP" or "PARSE" };
 
     public async Task<byte[]> FetchImageBytesAsync(
         SourceManifest? source,
         string url,
         IReadOnlyDictionary<string, string>? extraHeaders = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default, bool anonymous = false)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps)
             throw new SourceError("CONFIG", "无效的图片地址");
@@ -47,6 +77,7 @@ public sealed class ImagePipeline
         var partition = source?.Key ?? "_public";
         var decryptSpec = source?.ImageDecrypt;
         var cacheIdentity = $"{partition}|{url}|{decryptSpec?.Type}:{decryptSpec?.Key}:{decryptSpec?.Iv}";
+        if (anonymous) cacheIdentity = "anonymous|" + cacheIdentity;
         return await FetchCachedAsync(partition, cacheIdentity, async () =>
         {
             var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -59,6 +90,7 @@ public sealed class ImagePipeline
                 foreach (var (k, v) in extraHeaders) headers[k] = v;
             }
 
+            if (anonymous) headers.Clear(); // 外部页及跨源备用地址均不转发插件或会话头。
             var raw = await _http.DownloadBytesValidatedAsync(uri, headers, MaxImageBytes, ct).ConfigureAwait(false);
             return ProcessImagePayload(raw, decryptSpec);
         }, ct).ConfigureAwait(false);

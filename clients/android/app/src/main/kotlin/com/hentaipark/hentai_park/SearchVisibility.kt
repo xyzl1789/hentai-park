@@ -18,7 +18,11 @@ internal fun SearchVisibilityOptions(
 ) {
     var open by remember { mutableStateOf(false) }
     Box {
-        TextButton(onClick={ open=true }) { Text(prefs.tr("内容过滤")) }
+        ParkMenuChip(
+            label = prefs.tr("内容过滤"),
+            active = showBlocked || hidePreviews,
+            onClick = { open = true },
+        )
         DropdownMenu(expanded=open,onDismissRequest={ open=false }) {
             DropdownMenuItem(text={ Text(prefs.tr(if (showBlocked) "隐藏被过滤内容" else "显示被过滤内容")) },
                 onClick={ blocked(!showBlocked);open=false })
@@ -32,7 +36,11 @@ internal fun SearchVisibilityOptions(
 internal fun SearchDomainChoice(prefs: ReaderPreferences, domain: String, change: (String) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
-        TextButton(onClick={ open=true }) { Text(prefs.tr(domainNames[domain] ?: "全部分类")) }
+        ParkMenuChip(
+            label = prefs.tr(domainNames[domain] ?: "全部分类"),
+            active = domain.isNotEmpty(),
+            onClick = { open = true },
+        )
         DropdownMenu(expanded=open,onDismissRequest={ open=false }) {
             for (key in listOf("") + prefs.domainOrder) {
                 DropdownMenuItem(text={ Text(prefs.tr(domainNames[key] ?: "全部分类")) },onClick={ change(key);open=false })

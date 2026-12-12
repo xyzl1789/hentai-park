@@ -1,5 +1,111 @@
 import Foundation
 
+public struct SubscriptionPostSummary:Identifiable,Sendable {
+  public let id,title:String
+  public let mediaKinds:Set<String>
+  public let videoIDs:[String]
+  public let hasText,onlyPreview,hasMedia:Bool
+  fileprivate let origin:String
+  fileprivate let raw:Data
+  public func matches(_ mode:String)->Bool{
+    switch mode {case "image","video":return mediaKinds.contains(mode);case "text":return !hasMedia && hasText;case "media":return hasMedia;default:return true}
+  }
+}
+public struct SubscriptionPostBatch:Sendable {
+  public let rows:[SubscriptionPostSummary]
+  public let next:String?
+}
+public struct SubscriptionJoinedSource:Identifiable,Sendable {
+  public let id,name:String
+  public let communities:Bool
+}
+public struct SubscriptionJoinedRow:Identifiable,Decodable,Sendable{
+  public let id:String
+  public let label:String?
+}
+public struct SubscriptionJoinedPage:Sendable{
+  public let rows:[SubscriptionJoinedRow]
+  public let next:String?
+}
+extension ProgressSession{
+  public func hasSubscriptionShorts(_ library:SourceLibrary,source:String)async throws->Bool{
+    let base=directory
+    return try await run{_,request in
+      let manifest=try library.service(directory:base,request:request).sourceManifest(source:source,request:request)
+      guard let fields=try JSONSerialization.jsonObject(with:Data(manifest.utf8)) as? [String:Any] else{throw SiteReadError.malformed}
+      return fields["postShortVideos"] as? Bool==true
+    }
+  }
+  public func joinedSources(_ library:SourceLibrary)async throws->[SubscriptionJoinedSource]{
+    let base=directory
+    return try await run{_,request in
+      let svc=try library.service(directory:base,request:request)
+      guard let entries=try JSONSerialization.jsonObject(with:Data(svc.discoverySources(request:request).utf8)) as? [[String:Any]] else{throw SiteReadError.malformed}
+      var out=[SubscriptionJoinedSource]()
+      for entry in entries where entry["subscription"] as? Bool==true && entry["enabled"] as? Bool != false {
+        guard let k=entry["key"] as? String else{continue}
+        let raw=try svc.sourceManifest(source:k,request:request)
+        guard let manifest=try JSONSerialization.jsonObject(with:Data(raw.utf8)) as? [String:Any],let spec=manifest["subscription"] as? [String:Any],spec["joinedTargets"] as? Bool==true else{continue}
+        out.append(.init(id:k,name:entry["name"] as? String ?? k,communities:spec["communities"] as? Bool==true))
+      }
+      return out
+    }
+  }
+  public func joinedTargets(_ library:SourceLibrary,site:SubscriptionJoinedSource,communities:Bool,query:String,cursor:String?,confirmation:ManualRead?)async throws->SubscriptionJoinedPage{
+    guard !communities || site.communities else{throw SiteReadError.malformed}
+    var options=["mode":"page"]
+    if communities{options["kind"]="community"}
+    if !query.isEmpty{options["query"]=query}
+    if let cursor{options["cursor"]=cursor}
+    let raw=try await siteRead(library,site:site.id,method:.subscriptionTargets,arguments:String(decoding:try JSONEncoder().encode([options]),as:UTF8.self),confirmation:confirmation)
+    struct Output:Decodable{let targets:[SubscriptionJoinedRow];let cursor:String?;let hasNext:Bool?}
+    let value=try JSONDecoder().decode(Output.self,from:Data(raw.utf8))
+    guard value.targets.count<=2000 else{throw SiteReadError.malformed}
+    let token=value.cursor.flatMap{$0.isEmpty ? nil:$0}
+    guard value.hasNext != true || token != nil,token==nil || (token != cursor) else{throw SiteReadError.malformed}
+    var seen=Set<String>()
+    return .init(rows:value.targets.filter{!$0.id.isEmpty && seen.insert($0.id).inserted},next:value.hasNext==false ? nil:token)
+  }
+  public func subscriptionSearch(_ library:SourceLibrary,site:InstalledSite,dimension:String,target:String,confirmation:ManualRead?)async throws->DetailSearchTag{
+    struct Answer:Decodable{let keyword:String;let filters:[String:PluginOptionValue]}
+    let arg=String(decoding:try JSONEncoder().encode([["dimension":dimension,"target":target]]),as:UTF8.self)
+    let raw=try await siteRead(library,site:site.key,method:.subscriptionQuery,arguments:arg,confirmation:confirmation)
+    let reply=try JSONDecoder().decode(Answer.self,from:Data(raw.utf8))
+    guard !reply.keyword.isEmpty || !reply.filters.isEmpty else{throw SiteReadError.malformed}
+    return DetailSearchTag(name:reply.keyword,keyword:reply.keyword,filters:reply.filters)
+  }
+  public func subscriptionPosts(_ library:SourceLibrary,site:InstalledSite,target:String,cursor:String?,reveal:Bool,confirmation:ManualRead?)async throws->SubscriptionPostBatch{
+    let args:[Any]=[target,["cursor":cursor as Any? ?? NSNull()]]
+    let raw=try await siteRead(library,site:site.key,method:.subscriptionPosts,arguments:String(decoding:try JSONSerialization.data(withJSONObject:args),as:UTF8.self),confirmation:confirmation)
+    guard let batch=try JSONSerialization.jsonObject(with:Data(raw.utf8)) as? [String:Any],let items=batch["items"] as? [[String:Any]],items.count<=2000,let more=batch["hasNext"] as? Bool else{throw SiteReadError.malformed}
+    let next=batch["cursor"] as? String
+    guard !more || (next?.isEmpty==false && next != cursor) else{throw SiteReadError.malformed}
+    var canonical=[[String:Any]]()
+    for var item in items{
+      guard let id=item["id"] as? String,!id.isEmpty else{throw SiteReadError.malformed}
+      if (item["title"] as? String)?.isEmpty != false{item["title"]=(item["text"] as? String)?.split(separator:"\n").first.map{String($0.prefix(120))} ?? id}
+      canonical.append(item)
+    }
+    let doc=try JSONSerialization.data(withJSONObject:["items":canonical,"hasNext":false] as [String:Any])
+    let display=try await decodeSitePage(String(decoding:doc,as:UTF8.self),source:site.key,cursor:nil,revealBlocked:reveal)
+    var rawByID=[String:[String:Any]]()
+    for item in canonical{if let id=item["id"] as? String,rawByID[id]==nil{rawByID[id]=item}}
+    var seen=Set<String>()
+    let rows=try display.items.filter{seen.insert($0.id).inserted}.map{work in
+      guard let obj=rawByID[work.id] else{throw SiteReadError.malformed}
+      let media=obj["media"] as? [[String:Any]] ?? []
+      var videos=Set<String>()
+      let ids=media.compactMap{m->String? in guard m["type"] as? String=="video",let id=m["id"] as? String,!id.isEmpty,videos.insert(id).inserted else{return nil};return id}
+      return SubscriptionPostSummary(id:work.id,title:work.title,mediaKinds:Set(media.compactMap{$0["type"] as? String}),videoIDs:ids,hasText:!(obj["text"] as? String ?? "").trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,onlyPreview:work.onlyPreviews,hasMedia:!media.isEmpty,origin:site.key,raw:try JSONSerialization.data(withJSONObject:obj))
+    }
+    return SubscriptionPostBatch(rows:rows,next:more ? next:nil)
+  }
+  public func openSubscriptionPost(_ row:SubscriptionPostSummary,site:String)async throws->SiteWork{
+    guard row.origin==site,let obj=try JSONSerialization.jsonObject(with:row.raw) as? [String:Any],obj["id"] as? String == row.id else{throw SiteReadError.malformed}
+    return try await decodeSubscriptionPost(obj,source:site)
+  }
+}
+
 public struct SubscriptionUpdates: Decodable, Sendable {
   public struct Target: Decodable, Identifiable, Sendable {
     public let id: String

@@ -87,7 +87,9 @@ fn lock_record(dir: &Path) -> Result<Option<fs::File>> {
         .open(lock)?;
     match fs2::FileExt::try_lock_exclusive(&f) {
         Ok(()) => Ok(Some(f)),
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        // Windows 的 ERROR_LOCK_VIOLATION 不一定映射为 WouldBlock；持锁表示仍在采集。
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock
+            || e.raw_os_error().is_some_and(|code| Some(code) == fs2::lock_contended_error().raw_os_error()) => Ok(None),
         Err(e) => Err(e.into()),
     }
 }

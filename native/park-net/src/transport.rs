@@ -6,11 +6,22 @@ use crate::{
 use bytes::Bytes;
 use http::{header, HeaderMap, Method, StatusCode};
 use http_body_util::{BodyExt, Full};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::{ClientConfig, RootCertStore};
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tokio_util::sync::CancellationToken;
 use url::{Position, Url};
+
+pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36";
+
+const POOL_IDLE_TTL: Duration = Duration::from_secs(45);
+const MAX_H1_PER_KEY: usize = 6;
+const MAX_POOL_KEYS: usize = 64;
 
 pub fn public_https(url: &Url) -> bool {
     url.port_or_known_default() == Some(443) && public_https_host(url)
@@ -39,7 +50,9 @@ enum HostScope {
 pub struct Transport {
     pub(crate) tls: Arc<ClientConfig>,
     pub(crate) proxy: Option<Url>,
+    pool: Arc<Mutex<ConnectionPool>>,
 }
+#[derive(Clone)]
 pub struct Request {
     pub url: Url,
     pub method: Method,
@@ -53,6 +66,161 @@ pub struct Response {
     pub headers: HeaderMap,
     pub body: Bytes,
     pub url: Url,
+}
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+struct PoolKey {
+    partition: u64,
+    scheme: String,
+    host: String,
+    port: u16,
+    pinned: Option<IpAddr>,
+}
+
+struct H1Entry {
+    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    task: Arc<ConnectionTask>,
+    idle_since: Instant,
+    epoch: CancellationToken,
+}
+
+struct H2Entry {
+    sender: hyper::client::conn::http2::SendRequest<Full<Bytes>>,
+    task: Arc<ConnectionTask>,
+    last_used: Instant,
+    epoch: CancellationToken,
+}
+
+#[derive(Default)]
+struct ConnectionPool {
+    h1: HashMap<PoolKey, Vec<H1Entry>>,
+    h2: HashMap<PoolKey, H2Entry>,
+}
+
+enum PooledSender {
+    H1 {
+        sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+        task: Arc<ConnectionTask>,
+        reused: bool,
+    },
+    H2 {
+        sender: hyper::client::conn::http2::SendRequest<Full<Bytes>>,
+        task: Arc<ConnectionTask>,
+        reused: bool,
+    },
+}
+
+struct RecycleH1 {
+    key: PoolKey,
+    pool: Arc<Mutex<ConnectionPool>>,
+    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    task: Arc<ConnectionTask>,
+    epoch: CancellationToken,
+    keep_alive: bool,
+}
+
+impl ConnectionPool {
+    fn prune_locked(&mut self) {
+        let now = Instant::now();
+        self.h2.retain(|_, entry| {
+            !entry.epoch.is_cancelled()
+                && !entry.sender.is_closed()
+                && now.duration_since(entry.last_used) <= POOL_IDLE_TTL
+        });
+        self.h1.retain(|_, list| {
+            list.retain(|entry| {
+                !entry.epoch.is_cancelled()
+                    && !entry.sender.is_closed()
+                    && now.duration_since(entry.idle_since) <= POOL_IDLE_TTL
+            });
+            !list.is_empty()
+        });
+    }
+
+    fn checkout(&mut self, key: &PoolKey, epoch: &CancellationToken) -> Option<PooledSender> {
+        self.prune_locked();
+        if let Some(entry) = self.h2.get_mut(key) {
+            if !epoch.is_cancelled() && !entry.sender.is_closed() {
+                entry.last_used = Instant::now();
+                return Some(PooledSender::H2 {
+                    sender: entry.sender.clone(),
+                    task: entry.task.clone(),
+                    reused: true,
+                });
+            }
+        }
+        if let Some(list) = self.h1.get_mut(key) {
+            while let Some(entry) = list.pop() {
+                if !epoch.is_cancelled() && !entry.sender.is_closed() {
+                    if list.is_empty() {
+                        self.h1.remove(key);
+                    }
+                    return Some(PooledSender::H1 {
+                        sender: entry.sender,
+                        task: entry.task,
+                        reused: true,
+                    });
+                }
+            }
+            self.h1.remove(key);
+        }
+        None
+    }
+
+    fn insert_h2(
+        &mut self,
+        key: PoolKey,
+        sender: hyper::client::conn::http2::SendRequest<Full<Bytes>>,
+        task: Arc<ConnectionTask>,
+        epoch: CancellationToken,
+    ) {
+        self.prune_locked();
+        if self.h2.len() >= MAX_POOL_KEYS {
+            if let Some(oldest) = self
+                .h2
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.h2.remove(&oldest);
+            }
+        }
+        self.h2.insert(
+            key,
+            H2Entry {
+                sender,
+                task,
+                last_used: Instant::now(),
+                epoch,
+            },
+        );
+    }
+
+    fn evict_h2(&mut self, key: &PoolKey) {
+        self.h2.remove(key);
+    }
+
+    fn checkin_h1(&mut self, key: PoolKey, entry: H1Entry) {
+        if entry.epoch.is_cancelled() || entry.sender.is_closed() {
+            return;
+        }
+        self.prune_locked();
+        if !self.h1.contains_key(&key) && self.h1.len() >= MAX_POOL_KEYS {
+            if let Some(oldest) = self
+                .h1
+                .iter()
+                .min_by_key(|(_, v)| v.last().map_or_else(Instant::now, |e| e.idle_since))
+                .map(|(k, _)| k.clone())
+            {
+                self.h1.remove(&oldest);
+            }
+        }
+        let list = self.h1.entry(key).or_default();
+        if list.len() >= MAX_H1_PER_KEY {
+            list.remove(0);
+        }
+        list.push(entry);
+    }
 }
 
 // 只要请求结束或 future 被取消，负责套接字的后台任务就一起退出。
@@ -69,7 +237,8 @@ pub struct WireResponse {
     pub headers: HeaderMap,
     pub url: Url,
     body: hyper::body::Incoming,
-    _connection: ConnectionTask,
+    _connection: Arc<ConnectionTask>,
+    recycle: Option<RecycleH1>,
     epoch: CancellationToken,
     cancel: CancellationToken,
     deadline: tokio::time::Instant,
@@ -80,7 +249,24 @@ impl WireResponse {
         loop {
             let frame = tokio::select! {biased;_=self.cancel.cancelled()=>return Err(Error::Cancelled),_=self.epoch.cancelled()=>return Err(Error::Cancelled),
             result=tokio::time::timeout_at(self.deadline,self.body.frame())=>result.map_err(|_|Error::Timeout)?,};
-            let Some(frame) = frame else { return Ok(None) };
+            let Some(frame) = frame else {
+                if let Some(r) = self.recycle.take() {
+                    if r.keep_alive {
+                        if let Ok(mut guard) = r.pool.lock() {
+                            guard.checkin_h1(
+                                r.key,
+                                H1Entry {
+                                    sender: r.sender,
+                                    task: r.task,
+                                    idle_since: Instant::now(),
+                                    epoch: r.epoch,
+                                },
+                            );
+                        }
+                    }
+                }
+                return Ok(None);
+            };
             if let Ok(bytes) = frame.map_err(|_| Error::Network)?.into_data() {
                 return Ok(Some(bytes));
             }
@@ -110,7 +296,7 @@ impl Transport {
             .with_safe_default_protocol_versions().map_err(|_| Error::Tls)
     }
 
-    fn configured(proxy: Option<Url>, tls: ClientConfig) -> Result<Self, Error> {
+    fn configured(proxy: Option<Url>, mut tls: ClientConfig) -> Result<Self, Error> {
         if proxy.as_ref().is_some_and(|p| {
             !matches!(p.scheme(), "http" | "https")
                 || p.host().is_none()
@@ -122,9 +308,11 @@ impl Transport {
         }) {
             return Err(Error::Blocked);
         }
+        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Ok(Self {
             proxy,
             tls: Arc::new(tls),
+            pool: Arc::new(Mutex::new(ConnectionPool::default())),
         })
     }
     pub fn public_roots() -> RootCertStore {
@@ -170,31 +358,80 @@ impl Transport {
         timeout: Duration, cancel: &CancellationToken, read: Option<&crate::ReadScope>, scope: HostScope,
     ) -> Result<Response, Error> {
         let head = request.method == Method::HEAD;
-        let mut response = self
-            .open_scoped(session, domains, request, timeout, cancel, scope, read)
-            .await?;
-        let mut data = Vec::new();
-        while let Some(chunk) = response.next_chunk().await? {
-            if chunk.len() > max_bytes - data.len() {
-                return Err(Error::Limit);
+        let idempotent = matches!(request.method, Method::GET | Method::HEAD);
+        let max_attempts = if idempotent { 3 } else { 1 };
+        let overall_deadline = tokio::time::Instant::now() + timeout;
+        let mut last_err = Error::Network;
+
+        for attempt in 0..max_attempts {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
             }
-            data.extend_from_slice(&chunk);
-        }
-        if !head && !data.is_empty() {
-            if let Some(encoding) = response.headers.get(header::CONTENT_ENCODING) {
-                data = decode(
-                    data,
-                    encoding.to_str().map_err(|_| Error::Network)?,
-                    max_bytes,
-                )?;
+            if attempt > 0 {
+                let backoff = Duration::from_millis(150 * attempt as u64);
+                let now = tokio::time::Instant::now();
+                if now + backoff + Duration::from_millis(800) >= overall_deadline {
+                    return Err(last_err);
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(Error::Cancelled),
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+            }
+            let remaining = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::Timeout);
+            }
+            let step = async {
+                let mut response = self
+                    .open_scoped(session, domains, request.clone(), remaining, cancel, scope, read)
+                    .await?;
+                let mut data = Vec::new();
+                while let Some(chunk) = response.next_chunk().await? {
+                    if chunk.len() > max_bytes - data.len() {
+                        return Err(Error::Limit);
+                    }
+                    data.extend_from_slice(&chunk);
+                }
+                if !head && !data.is_empty() {
+                    if let Some(encoding) = response.headers.get(header::CONTENT_ENCODING) {
+                        data = decode(
+                            data,
+                            encoding.to_str().map_err(|_| Error::Network)?,
+                            max_bytes,
+                        )?;
+                    }
+                }
+                Ok(Response {
+                    status: response.status,
+                    headers: response.headers,
+                    body: data.into(),
+                    url: response.url,
+                })
+            };
+            match step.await {
+                Ok(resp) => {
+                    if idempotent
+                        && attempt + 1 < max_attempts
+                        && matches!(resp.status.as_u16(), 408 | 500 | 502 | 503 | 504)
+                        && tokio::time::Instant::now() + Duration::from_millis(950) < overall_deadline
+                    {
+                        last_err = Error::Network;
+                        continue;
+                    }
+                    return Ok(resp);
+                }
+                Err(err @ (Error::Network | Error::Connection | Error::Timeout))
+                    if idempotent && attempt + 1 < max_attempts =>
+                {
+                    last_err = err;
+                    continue;
+                }
+                Err(err) => return Err(err),
             }
         }
-        Ok(Response {
-            status: response.status,
-            headers: response.headers,
-            body: data.into(),
-            url: response.url,
-        })
+        Err(last_err)
     }
     pub async fn open(
         &self,
@@ -336,50 +573,217 @@ impl Transport {
             } else {
                 AddressPolicy::AllPublic
             };
-            let socket = connect(url, pinned, self.proxy.as_ref(), self.tls.clone(), addresses).await?;
-            let (mut sender, connection) =
-                hyper::client::conn::http1::handshake(TokioIo::new(socket))
-                    .await
-                    .map_err(|_| Error::Network)?;
-            let _task = ConnectionTask(tokio::spawn(async move {
-                let _ = connection.await;
-            }));
-            let mut builder = http::Request::builder()
-                .method(&request.method)
-                .uri(&url[Position::BeforePath..Position::AfterQuery]);
-            let headers = builder.headers_mut().ok_or(Error::Blocked)?;
-            headers.clone_from(&request.headers);
-            if original_chain && declared && public_https(url) && scope == HostScope::PluginHttp {
-                headers.extend(session.request_headers.clone());
-                if !headers.contains_key(header::USER_AGENT) {
-                    if let Some(agent) = session.verified_agent(url)? {
-                        headers.insert(header::USER_AGENT, agent);
+            let mut outbound_headers = request.headers.clone();
+            if original_chain && declared && public_https(url) {
+                if scope == HostScope::PluginHttp {
+                    outbound_headers.extend(session.request_headers.clone());
+                    if !outbound_headers.contains_key(header::USER_AGENT) {
+                        if let Some(agent) = session.verified_agent(url)? {
+                            outbound_headers.insert(header::USER_AGENT, agent);
+                        }
+                    }
+                } else if scope == HostScope::PublicResource
+                    && session.purpose() == crate::Purpose::ExternalImage
+                    && !outbound_headers.contains_key(header::USER_AGENT)
+                {
+                    if let Some(agent) = session
+                        .user_agent
+                        .clone()
+                        .or(session.verified_agent(url)?)
+                    {
+                        outbound_headers.insert(header::USER_AGENT, agent);
                     }
                 }
             }
-            let authority = &url[Position::BeforeHost..Position::AfterPort];
-            headers.insert(header::HOST, authority.parse().map_err(|_| Error::Blocked)?);
-            if !external_read && !headers.contains_key(header::COOKIE) {
+            if !outbound_headers.contains_key(header::USER_AGENT) {
+                outbound_headers.insert(
+                    header::USER_AGENT,
+                    header::HeaderValue::from_static(DEFAULT_USER_AGENT),
+                );
+            }
+            if !external_read && !outbound_headers.contains_key(header::COOKIE) {
                 let value = session.header(url, epoch)?;
                 if !value.is_empty() {
-                    headers.insert(header::COOKIE, value.parse().map_err(|_| Error::Blocked)?);
+                    outbound_headers.insert(header::COOKIE, value.parse().map_err(|_| Error::Blocked)?);
                 }
             }
-            headers.insert(
+            outbound_headers.insert(
                 header::ACCEPT_ENCODING,
-                if !session.purpose.credentials() || request.headers.contains_key(header::RANGE) {
+                if !session.purpose.credentials() || outbound_headers.contains_key(header::RANGE) {
                     header::HeaderValue::from_static("identity")
                 } else {
                     header::HeaderValue::from_static("gzip, deflate")
                 },
             );
-            let outbound = builder
-                .body(Full::new(request.body.clone().unwrap_or_default()))
-                .map_err(|_| Error::Blocked)?;
-            let response = sender
-                .send_request(outbound)
-                .await
-                .map_err(|_| Error::Network)?;
+
+            let host_str = url.host_str().ok_or(Error::Blocked)?.to_owned();
+            let port = url.port_or_known_default().ok_or(Error::Blocked)?;
+            let pool_key = PoolKey {
+                partition: session.id,
+                scheme: url.scheme().to_owned(),
+                host: host_str,
+                port,
+                pinned,
+            };
+
+            let build_req = |is_h2: bool| -> Result<http::Request<Full<Bytes>>, Error> {
+                let mut clean_h2 = url.clone();
+                clean_h2.set_fragment(None);
+                let uri = if is_h2 {
+                    clean_h2.as_str()
+                } else {
+                    &url[Position::BeforePath..Position::AfterQuery]
+                };
+                let mut builder = http::Request::builder()
+                    .method(&request.method)
+                    .uri(uri);
+                let headers = builder.headers_mut().ok_or(Error::Blocked)?;
+                headers.clone_from(&outbound_headers);
+                if is_h2 {
+                    for hop in [
+                        header::HOST,
+                        header::CONNECTION,
+                        header::HeaderName::from_static("keep-alive"),
+                        header::HeaderName::from_static("proxy-connection"),
+                        header::TRANSFER_ENCODING,
+                        header::UPGRADE,
+                    ] {
+                        headers.remove(hop);
+                    }
+                } else {
+                    let authority = &url[Position::BeforeHost..Position::AfterPort];
+                    headers.insert(header::HOST, authority.parse().map_err(|_| Error::Blocked)?);
+                }
+                builder
+                    .body(Full::new(request.body.clone().unwrap_or_default()))
+                    .map_err(|_| Error::Blocked)
+            };
+
+            let (response, task, recycled_h1) = {
+                let mut pooled = self
+                    .pool
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.checkout(&pool_key, epoch));
+                let mut outcome = None;
+                for _ in 0..2 {
+                    let sender_choice = match pooled.take() {
+                        Some(s) => s,
+                        None => {
+                            let (socket, is_h2) =
+                                connect(url, pinned, self.proxy.as_ref(), self.tls.clone(), addresses)
+                                    .await?;
+                            if is_h2 {
+                                let (sender, connection) =
+                                    hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                                        .handshake(TokioIo::new(socket))
+                                        .await
+                                        .map_err(|_| Error::Network)?;
+                                let task = Arc::new(ConnectionTask(tokio::spawn(async move {
+                                    let _ = connection.await;
+                                })));
+                                if let Ok(mut guard) = self.pool.lock() {
+                                    guard.insert_h2(
+                                        pool_key.clone(),
+                                        sender.clone(),
+                                        task.clone(),
+                                        epoch.clone(),
+                                    );
+                                }
+                                PooledSender::H2 {
+                                    sender,
+                                    task,
+                                    reused: false,
+                                }
+                            } else {
+                                let (sender, connection) =
+                                    hyper::client::conn::http1::handshake(TokioIo::new(socket))
+                                        .await
+                                        .map_err(|_| Error::Network)?;
+                                let task = Arc::new(ConnectionTask(tokio::spawn(async move {
+                                    let _ = connection.await;
+                                })));
+                                PooledSender::H1 {
+                                    sender,
+                                    task,
+                                    reused: false,
+                                }
+                            }
+                        }
+                    };
+                    match sender_choice {
+                        PooledSender::H2 {
+                            mut sender,
+                            task,
+                            reused,
+                        } => {
+                            let req = build_req(true)?;
+                            let sent = match sender.ready().await {
+                                Ok(()) => sender.send_request(req).await,
+                                Err(e) => Err(e),
+                            };
+                            match sent {
+                                Ok(resp) => {
+                                    outcome = Some((resp, task, None));
+                                    break;
+                                }
+                                Err(_) if reused => {
+                                    if let Ok(mut guard) = self.pool.lock() {
+                                        guard.evict_h2(&pool_key);
+                                    }
+                                    continue;
+                                }
+                                Err(_) => {
+                                    if let Ok(mut guard) = self.pool.lock() {
+                                        guard.evict_h2(&pool_key);
+                                    }
+                                    return Err(Error::Network);
+                                }
+                            }
+                        }
+                        PooledSender::H1 {
+                            mut sender,
+                            task,
+                            reused,
+                        } => {
+                            let req = build_req(false)?;
+                            let sent = match sender.ready().await {
+                                Ok(()) => sender.send_request(req).await,
+                                Err(e) => Err(e),
+                            };
+                            match sent {
+                                Ok(resp) => {
+                                    let ver = resp.version();
+                                    let close = ver == http::Version::HTTP_10
+                                        || resp.headers().get_all(header::CONNECTION).iter().any(|v| {
+                                            v.to_str().ok().is_some_and(|s| {
+                                                s.to_ascii_lowercase()
+                                                    .split(',')
+                                                    .any(|t| t.trim() == "close")
+                                            })
+                                        });
+                                    outcome = Some((
+                                        resp,
+                                        task.clone(),
+                                        Some(RecycleH1 {
+                                            key: pool_key.clone(),
+                                            pool: self.pool.clone(),
+                                            sender,
+                                            task,
+                                            epoch: epoch.clone(),
+                                            keep_alive: !close,
+                                        }),
+                                    ));
+                                    break;
+                                }
+                                Err(_) if reused => continue,
+                                Err(_) => return Err(Error::Network),
+                            }
+                        }
+                    }
+                }
+                outcome.ok_or(Error::Network)?
+            };
             let status = response.status();
             if !external_read { session.accept(url, response.headers(), epoch)?; }
             if request.follow_redirects && matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
@@ -406,7 +810,8 @@ impl Transport {
                 headers: parts.headers,
                 url: request.url,
                 body,
-                _connection: _task,
+                _connection: task,
+                recycle: recycled_h1,
                 epoch: epoch.clone(),
                 cancel: cancel.clone(),
                 deadline,
@@ -436,4 +841,84 @@ fn decode(mut bytes: Vec<u8>, encodings: &str, limit: usize) -> Result<Vec<u8>, 
         bytes = decoded;
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Purpose, Sessions};
+
+    #[test]
+    fn transport_configures_http2_alpn_and_http1_helper_uses_http1() {
+        let t = Transport::new(None, Transport::public_roots()).expect("transport");
+        assert_eq!(t.tls.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+        let h1 = crate::connect::http1_tls_config(&t.tls);
+        assert_eq!(h1.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    }
+
+    #[test]
+    fn sessions_isolate_ids_and_track_external_image_user_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = Sessions::new(dir.path());
+        let a = sessions.partition("site_a", Purpose::ExternalImage).unwrap();
+        let b = sessions.partition("site_b", Purpose::ExternalImage).unwrap();
+        assert_ne!(a.id, b.id);
+        let custom = a.with_user_agent(http::HeaderValue::from_static("CustomUA/1.0"));
+        assert_eq!(custom.user_agent.as_ref().unwrap(), "CustomUA/1.0");
+    }
+
+    #[tokio::test]
+    async fn connection_pool_isolates_partitions_and_invalidates_cancelled_epoch() {
+        let (a, _b) = tokio::io::duplex(64);
+        let (sender1, conn1) = hyper::client::conn::http1::handshake(TokioIo::new(a))
+            .await
+            .unwrap();
+        let task1 = Arc::new(ConnectionTask(tokio::spawn(async move {
+            let _ = conn1.await;
+        })));
+        let epoch1 = CancellationToken::new();
+        let key1 = PoolKey {
+            partition: 1,
+            scheme: "https".to_owned(),
+            host: "example.com".to_owned(),
+            port: 443,
+            pinned: None,
+        };
+        let key2 = PoolKey {
+            partition: 2,
+            ..key1.clone()
+        };
+        let mut pool = ConnectionPool::default();
+        pool.checkin_h1(
+            key1.clone(),
+            H1Entry {
+                sender: sender1,
+                task: task1,
+                idle_since: Instant::now(),
+                epoch: epoch1.clone(),
+            },
+        );
+        assert!(pool.checkout(&key2, &epoch1).is_none());
+        let checked = pool.checkout(&key1, &epoch1);
+        assert!(matches!(checked, Some(PooledSender::H1 { reused: true, .. })));
+
+        let (a2, _b2) = tokio::io::duplex(64);
+        let (sender2, conn2) = hyper::client::conn::http1::handshake(TokioIo::new(a2))
+            .await
+            .unwrap();
+        let task2 = Arc::new(ConnectionTask(tokio::spawn(async move {
+            let _ = conn2.await;
+        })));
+        pool.checkin_h1(
+            key1.clone(),
+            H1Entry {
+                sender: sender2,
+                task: task2,
+                idle_since: Instant::now(),
+                epoch: epoch1.clone(),
+            },
+        );
+        epoch1.cancel();
+        assert!(pool.checkout(&key1, &epoch1).is_none());
+    }
 }

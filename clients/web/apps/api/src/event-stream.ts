@@ -26,7 +26,7 @@ export function registerEvents(
     const reset =
       raw === undefined ||
       after > Number(range.last) ||
-      (after > 0 && range.first !== null && after < Number(range.first) - 1);
+      (range.first !== null && after < Number(range.first) - 1);
     if (reset) after = Number(range.last);
 
     reply.hijack();

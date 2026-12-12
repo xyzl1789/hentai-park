@@ -1,13 +1,17 @@
 package com.hentaipark.hentai_park
 
 import android.content.Intent
+import android.net.Uri
 import android.text.format.Formatter
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
@@ -21,6 +25,22 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlin.math.roundToInt
 import kotlinx.coroutines.*
 import uniffi.park_ffi.*
+
+/** 下载项的视频导出：记住已授权来源与阶段，系统选择期间进程被重建后仍能完成。 */
+private data class VideoExport(val chapter: String, val quality: Int = 0, val source: String = "",
+                               val name: String = "", val gallery: Boolean = false, val stage: String = "prepare")
+
+private val VideoExportSaver = listSaver<VideoExport?, Any>(
+    save = { value -> value?.let { listOf(it.chapter,it.quality,it.source,it.name,it.gallery,it.stage) } ?: emptyList() },
+    restore = { saved -> if(saved.isEmpty()) null
+        else VideoExport(saved[0] as String,saved[1] as Int,saved[2] as String,saved[3] as String,
+            saved[4] as Boolean,saved[5] as String) })
+
+private class PreparedVideo {
+    var uri: Uri = Uri.EMPTY
+    var name: String = ""
+    var gallery: Boolean = false
+}
 
 @Composable
 internal fun rememberDownloadInfo(store: ProgressStore, row: LibraryWork, online: Boolean): DownloadRowInfo? {
@@ -99,12 +119,70 @@ internal fun DownloadTaskMenu(store: ProgressStore, row: LibraryWork, info: Down
     val scope = rememberCoroutineScope()
     var menu by rememberSaveable { mutableStateOf(false) }
     var categories by rememberSaveable { mutableStateOf(false) }
-    var videoBusy by remember { mutableStateOf(false) }
+    var sharing by remember { mutableStateOf(false) }
     var videoError by remember { mutableStateOf(false) }
     var loaded by remember(info,menu) { mutableStateOf(info) }
     var attempt by remember { mutableIntStateOf(0) }
     var loadFailed by remember { mutableStateOf(false) }
     val handset=LocalConfiguration.current.smallestScreenWidthDp<600
+    var video by rememberSaveable(stateSaver = VideoExportSaver) { mutableStateOf<VideoExport?>(null) }
+    val videoBusy = sharing || video != null
+    fun videoDone() { video = null }
+    val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if(granted) video=video?.copy(stage="save")
+        else {
+            android.widget.Toast.makeText(context,prefs.tr("需要存储权限才能保存视频"),android.widget.Toast.LENGTH_LONG).show()
+            videoError=true;videoDone()
+        }
+    }
+    val saver=rememberDocumentSaver { saved ->
+        when(saved) {
+            true -> {
+                android.widget.Toast.makeText(context,prefs.tr("已保存"),android.widget.Toast.LENGTH_SHORT).show()
+                videoDone();menu=false
+            }
+            false -> { videoError=true;videoDone() }
+            else -> videoDone()
+        }
+    }
+    LaunchedEffect(video) {
+        val job=video ?: return@LaunchedEffect
+        try {
+            when(job.stage) {
+                "prepare" -> {
+                    val prepared=PreparedVideo()
+                    withContext(Dispatchers.IO) {
+                        prepared.uri=ExportFileProvider.grantVideo(context,store,ChapterKey(row.source,row.workId,job.chapter))
+                        val file=prepared.uri.lastPathSegment.orEmpty()
+                        val extension=file.substringAfterLast('.',"").lowercase()
+                        val stem=exportStem(row.title)+if(job.quality>0) "_${job.quality}p" else ""
+                        // HLS 归档交给系统保存对话框；其余按系统认识的类型写入媒体库。
+                        prepared.name=if(extension=="m3u8") "$stem.zip" else "$stem.$extension"
+                        prepared.gallery=extension!="m3u8" && videoExport(prepared.name,extension)!=null
+                    }
+                    video=job.copy(source=prepared.uri.toString(),name=prepared.name,gallery=prepared.gallery,
+                        stage=if(!prepared.gallery) "pick" else if(needsLegacyStoragePermission(context)) "permission" else "save")
+                }
+                "permission" -> {
+                    video=job.copy(stage="permission-wait")
+                    permission.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                }
+                "save" -> {
+                    withContext(Dispatchers.IO) {
+                        val media=requireNotNull(videoExport(job.name,job.name.substringAfterLast('.',"").lowercase()))
+                        saveToGallery(context,media) { requireNotNull(context.contentResolver.openInputStream(Uri.parse(job.source))) }
+                    }
+                    android.widget.Toast.makeText(context,prefs.tr("已保存到相册"),android.widget.Toast.LENGTH_SHORT).show()
+                    videoDone();menu=false
+                }
+                "pick" -> {
+                    video=job.copy(stage="wait")
+                    saver(Uri.parse(job.source),job.name,if(job.name.endsWith(".zip")) "application/zip" else "application/octet-stream")
+                }
+            }
+        } catch(e:CancellationException) { throw e }
+        catch(_:Exception) { videoError=true;videoDone() }
+    }
     IconButton(onClick={menu=true;videoError=false}) {
         Icon(painterResource(R.drawable.more_action),prefs.tr("更多"),Modifier.rotate(if(handset) 90f else 0f))
     }
@@ -142,7 +220,11 @@ internal fun DownloadTaskMenu(store: ProgressStore, row: LibraryWork, info: Down
                 val chapter=task.chapters.singleOrNull()?.takeIf { it.id in task.completed }
                 if(chapter!=null) {
                     ListItem(headlineContent={Text(prefs.tr("导出视频文件"))},modifier=Modifier.clickable(enabled=!videoBusy) {
-                        videoBusy=true;videoError=false
+                        videoError=false
+                        video=VideoExport(chapter.id,task.videoQuality?.toInt() ?: 0)
+                    })
+                    ListItem(headlineContent={Text(prefs.tr("分享"))},modifier=Modifier.clickable(enabled=!videoBusy) {
+                        videoError=false;sharing=true
                         scope.launch {
                             try {
                                 val uri=withContext(Dispatchers.IO) {
@@ -154,7 +236,7 @@ internal fun DownloadTaskMenu(store: ProgressStore, row: LibraryWork, info: Down
                                 menu=false
                             } catch(e:CancellationException) { throw e }
                             catch(_:Exception) { videoError=true }
-                            finally { videoBusy=false }
+                            finally { sharing=false }
                         }
                     })
                     if(videoBusy) LinearProgressIndicator(Modifier.fillMaxWidth())

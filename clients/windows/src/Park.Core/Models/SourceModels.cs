@@ -144,6 +144,11 @@ public sealed record SourceManifest(
     IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> I18n,
     JsonObject RawManifest)
 {
+    public bool OffersSubscription(string dimension) =>
+        Capabilities.SubscriptionUpdates && RawManifest["updateSubscriptions"] is JsonObject updates &&
+        updates["dimensions"] is JsonArray dimensions && dimensions.OfType<JsonObject>()
+            .Any(item => item["key"] is JsonValue key && key.TryGetValue<string>(out var value) && value==dimension);
+
     public bool OffersReference(string category) =>
         (Capabilities.MetadataOnly || Capabilities.RankingOnly && Capabilities.MetadataDetail) &&
         (Category == category || RawManifest["rankings"] is JsonArray boards &&
@@ -399,7 +404,7 @@ public sealed record WorkPage(
     bool HasNext,
     string? Cursor);
 
-public sealed record TagEntry(string Name, string Keyword, int? Count = null, JsonObject? Filters = null);
+public sealed record TagEntry(string Name, string Keyword, int? Count = null, JsonObject? Filters = null, string? SearchTerm = null);
 public sealed record TagGroup(string Namespace, string Label, IReadOnlyList<TagEntry> Tags);
 public sealed record ChapterInfo(string Id, string Title)
 {
@@ -435,7 +440,8 @@ public sealed record WorkDetail(
     bool HasRelated = false,
     bool HasThumbnailPages = false,
     int? ThumbnailTotal = null,
-    bool CanSubscribe = false)
+    bool CanSubscribe = false,
+    bool CanSubscribeWork = false)
 {
     public IReadOnlyList<ChapterInfo> EffectiveChapters =>
         Chapters ?? [new ChapterInfo(string.IsNullOrEmpty(SingleChapterId) ? "_" : SingleChapterId, Item.Title)];

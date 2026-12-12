@@ -35,8 +35,10 @@ E-Hentai, nhentai, JM, WNACG의 작품 상세에서 **태그 여러 개 선택**
 | 창작 커뮤니티 | Pixiv · 레딧 · X / 트위터 · myfans.jp · pixivFANBOX · 텔레그램 |
 | 소설 | Cool18 · Book18 · Canovel · 69story · Literotica · Lush Stories · StoriesOnline |
 | 선술집 | Chub AI · Character Tavern · RisuRealm |
-| 게임 자료 | KUN Galgame · GalgameX · 次元茶馆 |
+| 게임 자료 | KUN Galgame · GalgameX · 次元茶馆 · Shuishi 게임 |
 | 온라인 게임 | itch.io · Gamcore |
+
+Shuishi 게임은 운영자 추천, 자료 업데이트, 태그 필터 및 게임 검색을 지원합니다. 자료 링크는 원본 다운로드 페이지를 열며 수학 인증과 Turnstile(활성화된 경우)은 사용자가 직접 완료합니다. 앱은 임시 파일 URL을 해석하거나 저장하지 않습니다.
 
 Android에서는 Pornhub 동영상 상세에서 제작자를 눌러 전체 목록을 볼 수 있습니다. 모두 재생은 모든 페이지를 모은 뒤 사이트 순서대로 재생합니다. 목록과 진행 위치는 기기에 저장되며 제작자 페이지나 보관함에서 이어 볼 수 있습니다.
 

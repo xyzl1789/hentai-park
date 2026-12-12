@@ -35,8 +35,10 @@ E-Hentai、nhentai、JM、WNACG の作品詳細で「タグを複数選択」を
 | クリエイターコミュニティ | Pixiv · Reddit · X / Twitter · myfans.jp · pixivFANBOX · Telegram |
 | 小説 | 禁忌書屋 · 色文網 · CA官能小説 · 69成人小説網 · Literotica · Lush Stories · StoriesOnline |
 | 酒場 | Chub AI · Character Tavern · RisuRealm |
-| ゲーム資料 | KUN Galgame · GalgameX · 次元茶馆 |
+| ゲーム資料 | KUN Galgame · GalgameX · 次元茶馆 · 睡時ゲーム |
 | オンラインゲーム | itch.io · Gamcore |
+
+睡時ゲームは管理者のおすすめ、リソース更新、タグ絞り込み、ゲーム検索に対応します。リソースを選ぶと元サイトのダウンロードページが開き、計算問題や Turnstile（有効な場合）は利用者が手動で完了します。アプリは一時的なファイル URL を解析・保存しません。
 
 Android では、Pornhub の動画詳細から投稿者をタップすると全動画を閲覧できます。「すべて再生」は全ページを取得してからサイト順に再生します。リストと進捗は端末に保存され、投稿者ページまたはライブラリから再開できます。
 

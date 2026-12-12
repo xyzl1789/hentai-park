@@ -50,9 +50,16 @@ pub fn open(path: &Path) -> Result<Connection, Error> {
         return Err(Error::Invalid);
     }
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    upgrade(&mut db)?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    db.pragma_update(None, "journal_mode", "wal")?;
+    Ok(db)
+}
+
+pub fn upgrade(db: &mut Connection) -> Result<(), Error> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     match version {
-        10 => (),
+        10 => Ok(()),
         7 => {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             // 基线 Windows 的同名业务表字段与移动端一致，仅新增订阅元数据和酒馆编辑历史。
@@ -64,13 +71,13 @@ pub fn open(path: &Path) -> Result<Connection, Error> {
                 "SELECT id,resource_uid,data_json FROM tavern_sessions LIMIT 0",
                 "SELECT identity,target,created_at FROM subscriptions LIMIT 0",
                 "SELECT id,token FROM restore_checkpoints LIMIT 0",
-            ]{tx.prepare(sql).map_err(|_|Error::Invalid)?;}
+            ] {
+                tx.prepare(sql).map_err(|_| Error::Invalid)?;
+            }
             tx.execute_batch(crate::SCHEMA)?;
             tx.commit()?;
+            Ok(())
         }
-        _ => return Err(Error::Version),
+        _ => Err(Error::Version),
     }
-    db.pragma_update(None, "foreign_keys", true)?;
-    db.pragma_update(None, "journal_mode", "wal")?;
-    Ok(db)
 }

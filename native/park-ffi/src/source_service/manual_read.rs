@@ -8,20 +8,57 @@ pub(super) fn confirmation_page(manifest: &Value, raw: &Value) -> Option<Url> {
         .as_str()
         .filter(|s| s.len() <= 8192 && !s.chars().any(char::is_control))?;
     let page = Url::parse(text).ok()?;
-    let host = page.host_str()?;
-    let domains = manifest["domains"].as_array()?;
-    (park_net::public_https(&page)
-        && domains.iter().filter_map(Value::as_str).any(|domain| {
-            host.eq_ignore_ascii_case(domain)
-                || host.ends_with(&format!(".{}", domain.to_ascii_lowercase()))
-        }))
-    .then_some(page)
+    let domains = SourceService::declared_domains(manifest);
+    (park_net::public_https(&page) && park_net::authorize(&page, &domains).is_ok())
+        .then_some(page)
 }
 
 #[derive(Record)]
 pub struct BrowseResult {
     pub content: Option<String>,
     pub confirmation: Option<Arc<ManualRead>>,
+}
+
+#[derive(Record)]
+pub struct PlaybackConfirmation {
+    pub url: String,
+    pub session: Arc<SiteDocumentSession>,
+}
+
+impl SourceService {
+    pub(super) fn playback_value(
+        &self, source: &str, manifest: &Value, digest: &str, output: Value, request: &Request,
+    ) -> Result<Value> {
+        let target = confirmation_page(manifest, &output["error"]["url"]);
+        let result = downloads::checked(output);
+        if let (Err(SourceFailure::ConfirmationRequired), Some(page)) = (&result, target) {
+            let window = self.catalog.manual_read_window(source, digest, &page, &plugins::budget(request))?;
+            *request.playback_page.lock().map_err(|_| SourceFailure::Storage)? = Some(PlaybackConfirmation {
+                url: page.to_string(),
+                session: Arc::new(SiteDocumentSession(window)),
+            });
+        }
+        result
+    }
+}
+
+#[uniffi::export]
+impl SourceService {
+    pub fn playback_confirmation(
+        &self, source: String, request: Arc<Request>,
+    ) -> Result<PlaybackConfirmation> {
+        let budget = plugins::budget(&request);
+        let (manifest, digest) = self.catalog.manifest_with_digest(&source, budget.clone())?;
+        let page = [&manifest["media"]["origin"], &manifest["network"]["origin"], &manifest["homepage"]]
+            .into_iter()
+            .find_map(|raw| confirmation_page(&manifest, raw))
+            .ok_or(SourceFailure::Configuration)?;
+        let window = self.catalog.manual_read_window(&source, &digest, &page, &budget)?;
+        Ok(PlaybackConfirmation {
+            url: page.to_string(),
+            session: Arc::new(SiteDocumentSession(window)),
+        })
+    }
 }
 
 #[derive(Object)]

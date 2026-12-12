@@ -118,9 +118,9 @@ import WebKit
         }
         guard active else { return }
         view.configuration.userContentController.add(compiled)
-        try await verification?.prepare(view)
+        let request = try await verification?.prepare(view, url: url) ?? URLRequest(url: url)
         guard active else { return }
-        view.load(URLRequest(url: url))
+        view.load(request)
       } catch { if active { state(false, true) } }
     }
     func close(_ view: WKWebView) {

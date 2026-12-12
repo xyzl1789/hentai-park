@@ -291,12 +291,14 @@ public sealed partial class SourceManager
         var sources = AllSources.Where(s => s.Enabled).OrderByDescending(s => s.Key == sourceKey);
         foreach (var record in sources)
         {
+            // 列表索引仅含启动摘要，当前详情已加载的实际插件才声明作者路由和域名。
+            var manifest = record.Key == sourceKey ? await ReadPluginManifestAsync(record, token) : record.Manifest;
             bool Owns(Uri url) => url.Scheme == "https" && url.IsDefaultPort && url.UserInfo.Length == 0 &&
-                record.Manifest.Domains.Any(domain => !string.IsNullOrWhiteSpace(domain) &&
+                manifest.Domains.Any(domain => !string.IsNullOrWhiteSpace(domain) &&
                     (url.IdnHost.Equals(domain, StringComparison.OrdinalIgnoreCase) ||
                      url.IdnHost.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase)));
             if (!Owns(link)) continue;
-            if (record.Manifest.Capabilities.ResolveContentLink)
+            if (manifest.Capabilities.ResolveContentLink)
             {
                 var result = await InvokeRawAsync(record, "resolveContentLink", [address], token, review: review) as JsonObject;
                 if (result is null) continue;
@@ -305,13 +307,15 @@ public sealed partial class SourceManager
                     return ("work", record.Key, id);
                 if (Uri.TryCreate(result["url"]?.ToString(), UriKind.Absolute, out var target) && Owns(target))
                 {
-                    if (type == "search" && record.Manifest.Capabilities.SearchLink) return ("search", record.Key, target.AbsoluteUri);
+                    if (type == "search" && manifest.Capabilities.SearchLink)
+                        return (result["authorPlaylist"] is JsonValue flag && flag.TryGetValue<bool>(out var offered) && offered && manifest.Capabilities.Videos
+                            ? "author-playlist" : "search", record.Key, target.AbsoluteUri);
                     if (type == "external") return ("external", record.Key, target.AbsoluteUri);
                 }
             }
-            else if (record.Manifest.Capabilities.Detail)
+            else if (manifest.Capabilities.Detail)
             {
-                foreach (var pattern in record.Manifest.LinkPatterns)
+                foreach (var pattern in manifest.LinkPatterns)
                 {
                     var match = Regex.Match(address, pattern, RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(50));
                     if (!match.Success) continue;
@@ -429,10 +433,10 @@ public sealed partial class SourceManager
             ? preview.RawJson
             : null;
 
-        var capabilities = rec.Manifest.Capabilities;
-        var res = await InvokeRawAsync(rec, "detail", [workId, previewArg], ct, loaded: manifest => capabilities = manifest.Capabilities, review: review) as JsonObject
+        var activeManifest = rec.Manifest;
+        var res = await InvokeRawAsync(rec, "detail", [workId, previewArg], ct, loaded: manifest => activeManifest = manifest, review: review) as JsonObject
                   ?? throw new SourceError("PARSE", "详情数据无效");
-        return ParseDetail(sourceKey, workId, rec.Manifest, capabilities, res);
+        return ParseDetail(sourceKey, workId, activeManifest, activeManifest.Capabilities, res);
     }
 
     public async Task<WorkDetail> FetchSubscriptionPostAsync(string source, string target, string id, CancellationToken ct, ReviewSitePage review)
@@ -532,7 +536,7 @@ public sealed partial class SourceManager
         var singleChId = res["singleChapterId"]?.GetValue<string>() ?? "_";
 
         var tagGroups = new List<TagGroup>();
-        if (res["tags"] is JsonArray tgArr)
+        if ((res["tags"] ?? res["tagGroups"]) is JsonArray tgArr)
         {
             var flat = tgArr.OfType<JsonValue>().Select(v => v.TryGetValue<string>(out var s) ? s : "")
                 .Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => new TagEntry(s, s)).ToList();
@@ -547,7 +551,8 @@ public sealed partial class SourceManager
                         var tName = t["name"]?.GetValue<string>() ?? string.Empty;
                         var tKw = t["keyword"]?.GetValue<string>() ?? tName;
                         int? tCnt = t["count"] is JsonValue cv && cv.TryGetValue<int>(out var ci) ? ci : null;
-                        if (!string.IsNullOrEmpty(tName)) entries.Add(new TagEntry(tName, tKw, tCnt, t["filters"]?.DeepClone() as JsonObject));
+                        var term=t["searchTerm"] is JsonValue tv && tv.TryGetValue<string>(out var rawTerm) && rawTerm.Length>0 ? rawTerm : null;
+                        if (!string.IsNullOrEmpty(tName)) entries.Add(new TagEntry(tName, tKw, tCnt, t["filters"]?.DeepClone() as JsonObject,term));
                     }
                 }
                 if (entries.Count > 0)
@@ -597,7 +602,7 @@ public sealed partial class SourceManager
         return new WorkDetail(item, url, desc, tagGroups, chapters, singleChId, thumbs, related, variants, blocks,
             capabilities.Comments && !closed, capabilities.Related, capabilities.Thumbnails,
             res["thumbnailsTotal"] is JsonValue total && total.TryGetValue<int>(out var count) && count >= 0 ? count : null,
-            capabilities.SubscriptionUpdates);
+            manifest.OffersSubscription("filter"),manifest.OffersSubscription("work"));
     }
 
     private static IReadOnlyList<PageThumbnail> ParseThumbnails(JsonArray? previews)
@@ -646,6 +651,19 @@ public sealed partial class SourceManager
         return new DetailSectionPage(rows, (int?)result["page"] ?? page,
             (bool?)result["hasNext"] == true && (next is null || !JsonNode.DeepEquals(next, cursor)),
             (bool?)result["reset"] == true, next, result["sorts"] as JsonArray);
+    }
+
+    public async Task<ChapterPage> ResolveComicPageAsync(string sourceKey, string workId, string chapterId, ChapterPage page, int retry, CancellationToken ct)
+    {
+        var request = new { id = workId, chapterId = chapterId == "_" ? null : chapterId, index = page.Index, token = page.Token, retry };
+        var resolved = await InvokeRawAsync(RequireSource(sourceKey), "resolveImage", [request], ct) as JsonObject;
+        if (resolved?["url"] is not JsonValue value || !value.TryGetValue<string>(out var url) || string.IsNullOrWhiteSpace(url))
+            throw new SourceError("PARSE", "章节数据无效");
+        var headers = new Dictionary<string, string>(page.Headers ?? new Dictionary<string, string>(), StringComparer.OrdinalIgnoreCase);
+        if (resolved["headers"] is JsonObject extra)
+            foreach (var (key, entry) in extra)
+                if (entry is JsonValue v && v.TryGetValue<string>(out var header)) headers[key] = header;
+        return page with { Url = url, Headers = headers };
     }
 
     public async Task<IReadOnlyList<ChapterPage>> FetchChapterPagesAsync(string sourceKey, string workId, string chapterId, CancellationToken ct = default)
@@ -732,8 +750,21 @@ public sealed partial class SourceManager
     public async Task<Park.Native.VideoPlayback> OpenVideoAsync(string source, string work, string episode, CancellationToken ct)
     {
         var result = await VideoEntriesAsync(source, work, episode, ct).ConfigureAwait(false);
+        if(GetSource(source)?.Manifest is { Category:"live", Capabilities.Videos:true })return await Park.Native.VideoPlayback.OpenLiveAsync(source,work,result.Manifest,result.Entries,AppPaths.CacheDir,AppSettings.Instance.Proxy,ct).ConfigureAwait(false);
         return await Park.Native.VideoPlayback.OpenAsync(source, result.Manifest, result.Entries,
             AppPaths.CacheDir, AppSettings.Instance.Proxy, ct).ConfigureAwait(false);
+    }
+
+    public async Task<Park.Native.Bindings.HostLiveRecording> RenewLiveCaptureAsync(WorkItem work,string directory,CancellationToken ct)
+    {
+        // A second explicit Start requires a new plugin grant. Never retry an expired signed URL in the background.
+        var r=await VideoEntriesAsync(work.Source,work.Id,"_",ct).ConfigureAwait(false);
+        return await Task.Run(()=>{
+            using var request=new Park.Native.Bindings.Request();using var hook=ct.Register(request.Cancel);ct.ThrowIfCancellationRequested();
+            using var grant=Park.Native.Bindings.ParkFfiMethods.HostLiveLines(new(work.Source,work.Id,"_"),r.Manifest,r.Entries,AppPaths.CacheDir,AppSettings.Instance.Proxy,Park.Native.WindowsTrust.Roots(),request);
+            using var store=Park.Native.Bindings.ProgressStore.OpenWindowsDatabase(AppPaths.DatabaseFile);
+            return grant.CreateHostRecording(store,grant.PreferredIndex(),work.Title,directory,request);
+        },ct).ConfigureAwait(false);
     }
 
     public async Task<Park.Native.Bindings.VideoLines> DownloadLinesAsync(WorkItem work, ChapterInfo episode, CancellationToken ct)
@@ -892,10 +923,19 @@ public sealed partial class SourceManager
 
     public async Task<string> NormalizeSubscriptionAsync(string key, string dimension, string input, CancellationToken ct)
     {
+        var result = await ResolveSubscriptionTargetAsync(key, dimension, input, ct);
+        return result.Id;
+    }
+
+    public async Task<(string Id, string Label)> ResolveSubscriptionTargetAsync(string key, string dimension, string input, CancellationToken ct)
+    {
         var source = RequireSource(key);
         if (!source.Enabled) throw new SourceError("CONFIG", "站点未启用");
         var normalized = await InvokeRawAsync(source, "updateSubscriptions.normalize", [dimension, input], ct) as JsonObject;
-        return normalized?["id"]?.GetValue<string>() is { Length: > 0 } id ? id : throw new SourceError("PARSE", "订阅目标无效");
+        var id = normalized?["id"]?.GetValue<string>()?.Trim();
+        if (string.IsNullOrEmpty(id)) throw new SourceError("PARSE", "订阅目标无效");
+        var label = normalized?["label"]?.GetValue<string>()?.Trim();
+        return (id, string.IsNullOrEmpty(label) ? id : label);
     }
 
     public string SubscriptionContext(string key)

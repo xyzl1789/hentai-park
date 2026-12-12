@@ -14,9 +14,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogWindowProvider
+import android.view.Gravity
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -327,6 +330,13 @@ private fun AuthorPlaylistPlayer(store: ProgressStore, prefs: ReaderPreferences,
             }
         }
         if (LocalConfiguration.current.screenWidthDp >= 720) Dialog(onDismissRequest = dismiss) {
+            // 宽窗队列吸附在末端，仍沿用系统对话框的返回键、点空白关闭和焦点行为。
+            val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+            DisposableEffect(window) {
+                val previous = window?.attributes?.gravity
+                window?.setGravity(Gravity.END or Gravity.CENTER_VERTICAL)
+                onDispose { if (window != null && previous != null) window.setGravity(previous) }
+            }
             Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerHigh) { content() }
         } else ModalBottomSheet(onDismissRequest = dismiss, containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {

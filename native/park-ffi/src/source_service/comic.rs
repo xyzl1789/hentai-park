@@ -66,7 +66,10 @@ impl RemoteChapter {
         let headers = self.headers.clone();
         let catalog = self.catalog.clone();
         let digest = self.digest.clone();
-        self.loader.load(&stable, strips, crop, Route { host, browser_session: None }, priority, move |retry, token| {
+        let browser_session = page["url"]
+            .as_str()
+            .and_then(|url| self.loader.browser_session_for(url));
+        self.loader.load(&stable, strips, crop, Route { host, browser_session }, priority, move |retry, token| {
             if page["url"].as_str().is_some_and(|url| !url.is_empty()) {
                 return ResolvedImage::from_page(&page, &[&headers, &page["headers"]]);
             }
@@ -110,22 +113,7 @@ impl SourceService {
         &self, store: &ProgressStore, key: ChapterKey, pages: Vec<Value>,
         manifest: &Value, digest: String,
     ) -> Result<RemoteChapter> {
-        let domains = manifest["domains"]
-            .as_array()
-            .ok_or(SourceFailure::Unsupported)?
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
-        let loader = RemoteImages::new(
-            store.images.clone(),
-            self.routes.transport.clone(),
-            &self.routes.sessions,
-            &key.source,
-            domains,
-            self.routes.cache.clone(),
-            &manifest["imageDecrypt"],
-        )?;
+        let loader = self.remote_images(&key.source, store, manifest)?;
         Ok(RemoteChapter {
             pages,
             pool: store.images.clone(),

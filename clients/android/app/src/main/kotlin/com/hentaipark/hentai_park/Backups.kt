@@ -105,6 +105,7 @@ internal fun Backups(store: ProgressStore, prefs: ReaderPreferences, restored: (
     var credentials by rememberSaveable { mutableStateOf(false) }
     var active by remember { mutableStateOf<Request?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+    val saver=rememberDocumentSaver { saved -> if(saved!=null) error=if(saved) "已保存" else "保存失败，请重试" }
     var restoreFile by rememberSaveable { mutableStateOf<String?>(null) }
     var deleteFile by rememberSaveable { mutableStateOf<String?>(null) }
     var deleting by remember { mutableStateOf(false) }
@@ -157,6 +158,16 @@ internal fun Backups(store: ProgressStore, prefs: ReaderPreferences, restored: (
                     Box {
                         TextButton(enabled=active==null && !deleting,onClick={menu=true}) { Text(prefs.tr("更多")) }
                         DropdownMenu(expanded=menu,onDismissRequest={menu=false}) {
+                            DropdownMenuItem(text={Text(prefs.tr("保存"))},onClick={
+                                menu=false
+                                scope.launch {
+                                    try {
+                                        val uri=withContext(Dispatchers.IO) { ExportFileProvider.grant(context,file) }
+                                        saver(uri,file.name,"application/octet-stream")
+                                    } catch(e:CancellationException) { throw e }
+                                    catch (_:Exception) { error="操作失败，请重试" }
+                                }
+                            })
                             DropdownMenuItem(text={Text(prefs.tr("分享"))},onClick={
                                 menu=false
                                 val uri=ExportFileProvider.grant(context,file)
@@ -189,8 +200,15 @@ internal fun Backups(store: ProgressStore, prefs: ReaderPreferences, restored: (
         active=call
         scope.launch {
             try {
-                withContext(Dispatchers.IO) { store.createBackup(dir.path,backupTimestamp(),selected,library,settings,sources,call) }
+                val name=withContext(Dispatchers.IO) { store.createBackup(dir.path,backupTimestamp(),selected,library,settings,sources,call) }
+                // 备份默认只留在应用私有目录，Android 11 起用户无法通过文件管理器访问；
+                // 创建后立即交给系统保存对话框，取消不影响应用内已有的这份。
                 revision++
+                try {
+                    val uri=withContext(Dispatchers.IO) { ExportFileProvider.grant(context,File(dir,name)) }
+                    saver(uri,name,"application/octet-stream")
+                } catch(e:CancellationException) { throw e }
+                catch(_:Exception) { error="操作失败，请重试" }
             } catch (cancel: CancellationException) { throw cancel }
             catch (_:Exception) { error="导出失败，请重试" }
             finally { call.close();active=null }

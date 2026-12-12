@@ -18,6 +18,8 @@ import SwiftUI
     let work: SiteWork
   }
   @State private var destination: OpenedUpdate?
+  @State private var content:SubscriptionUpdates.Target?
+  @State private var joined=false
   @StateObject private var prompt = SitePrompt()
   @State private var hours = 6
   #if os(iOS)
@@ -37,7 +39,12 @@ import SwiftUI
 
   var body: some View {
     Group {
-      if let opened = destination, let library = InstalledSources.library {
+      if let target=content,let library=InstalledSources.library{
+        SubscriptionContentDestination(session:session,library:library,source:target.source,dimension:target.dimension,value:target.target,label:target.label,locale:locale,incognito:incognito,tr:tr,close:{content=nil})
+          .id([target.source,target.dimension,target.target])
+      }else if joined,let library=InstalledSources.library{
+        AppleJoinedTargets(session:session,library:library,locale:locale,incognito:incognito,tr:tr,close:{joined=false})
+      }else if let opened = destination, let library = InstalledSources.library {
         SiteDetails(session: session, library: library, site: opened.site,
                     workId: opened.work.id,
                     preview: nil, locale: locale, incognito: incognito, tr: tr,
@@ -153,12 +160,13 @@ import SwiftUI
               }
               if showsTargets {
                 Section(header: Text(tr("订阅状态"))) {
+                  Button(tr("已加入或已关注")){joined=true}
                   Button(tr("添加订阅")) { editor = SubscriptionDraft(original: nil) }
                   if data.targets.isEmpty { Text(tr("还没有订阅")) }
                   ForEach(data.targets) { target in
                     HStack {
                       VStack(alignment: .leading) {
-                        Text(target.label)
+                        Button(target.label){content=target}.buttonStyle(.borderless)
                         Text(target.error.isEmpty ? tr(target.enabled ? "检查已开启" : "检查已暂停")
                              : tr("检查失败：{code}").replacingOccurrences(of: "{code}", with: target.error)).font(.caption)
                       }
@@ -273,6 +281,201 @@ import SwiftUI
       } catch { if !Task.isCancelled { status = "加载失败" } }
     }
   }
+}
+
+@MainActor private struct AppleJoinedTargets:View{
+  let session:ProgressSession
+  let library:SourceLibrary
+  let locale:String
+  let incognito:Bool
+  let tr:(String)->String
+  let close:()->Void
+  @State private var sources:[SubscriptionJoinedSource]?
+  @State private var selected:SubscriptionJoinedSource?
+  @State private var communities=false
+  @State private var target:SubscriptionJoinedRow?
+  @State private var rows:[SubscriptionJoinedRow]=[]
+  @State private var input=""
+  @State private var query=""
+  @State private var cursor:String?
+  @State private var next:String?
+  @State private var visited=Set<String>()
+  @State private var loading=true
+  @State private var error:String?
+  @State private var revision=0
+  @StateObject private var prompt=SitePrompt()
+  var body:some View{
+    Group{
+      if let target,let selected{
+        SubscriptionContentDestination(session:session,library:library,source:selected.id,dimension:"posts",value:target.id,label:target.label ?? target.id,locale:locale,incognito:incognito,tr:tr,close:{self.target=nil})
+      }else{
+        List{
+          Button(tr("返回")){if selected==nil{close()}else{selected=nil;reset()}}
+          if let selected{
+            Text(selected.name).font(.headline)
+            if selected.communities{Toggle(tr("已加入频道"),isOn:Binding(get:{communities},set:{communities=$0;reset()}))}
+            TextField(tr("搜索"),text:$input).onSubmit{search()}
+            Button(tr("搜索")){search()}
+            ForEach(rows){r in Button(r.label ?? r.id){target=r}}
+            if let next,!loading,error==nil{Button(tr("加载更多")){cursor=next;revision+=1}}
+            if !loading,error==nil,rows.isEmpty{Text(tr("暂无内容"))}
+          }else if let sources{
+            ForEach(sources){s in Button(s.name){selected=s;communities=false;input="";query="";reset()}}
+            if sources.isEmpty{Text(tr("暂无内容"))}
+          }
+          if let error{Text(tr(error));Button(tr("重试")){revision+=1}}
+          if loading{ProgressView()}
+        }
+      }
+    }.task(id:revision){
+      loading=true;error=nil
+      defer{if !Task.isCancelled{loading=false}}
+      do{
+        if let selected{
+          let token=cursor
+          let result=try await prompt.perform{try await session.joinedTargets(library,site:selected,communities:communities,query:query,cursor:token,confirmation:$0)}
+          try Task.checkCancellation()
+          var tested=token==nil ? Set<String>():visited
+          if let n=result.next,!tested.insert(n).inserted{throw SiteReadError.malformed}
+          rows=SourceResultsMerge.page(rows,result.rows,replace:token==nil,id:\.id);visited=tested;next=result.next
+        }else{let list=try await session.joinedSources(library);try Task.checkCancellation();sources=list}
+      }catch{if !Task.isCancelled{self.error=siteMessage(error)}}
+    }.siteConfirmation(prompt,tr:tr)
+  }
+  private func reset(){cursor=nil;next=nil;visited=[];rows=[];revision+=1}
+  private func search(){query=input.trimmingCharacters(in:.whitespacesAndNewlines);reset()}
+}
+
+@MainActor private struct SubscriptionContentDestination:View{
+  let session:ProgressSession
+  let library:SourceLibrary
+  let source,dimension,value,label,locale:String
+  let incognito:Bool
+  let tr:(String)->String
+  let close:()->Void
+  @State private var site:InstalledSite?
+  @State private var query:DetailSearchTag?
+  @State private var error:String?
+  @State private var retry=0
+  @StateObject private var prompt=SitePrompt()
+  var body:some View{
+    Group{
+      if let site,dimension=="work"{
+        SiteDetails(session:session,library:library,site:site,workId:value,preview:nil,locale:locale,incognito:incognito,tr:tr,close:close)
+      }else if let site,dimension=="posts"{
+        AppleSubscriptionPosts(session:session,library:library,site:site,value:value,label:label,locale:locale,incognito:incognito,tr:tr,close:close)
+      }else if let site,let query {
+        SourceResults(session:session,library:library,site:site,locale:locale,incognito:incognito,tr:tr,startingTag:query,close:close)
+      }else {VStack{Button(tr("返回"),action:close);if let error{Text(tr(error));Button(tr("重试")){retry+=1}}else{ProgressView()}}}
+    }.task(id:retry){
+      error=nil
+      do {
+        guard let found=try await session.installedSites(library).first(where:{$0.key==source})else{throw SiteReadError.malformed}
+        let resolved:DetailSearchTag?
+        if dimension=="work" || dimension=="posts"{resolved=nil}
+        else{resolved=try await prompt.perform{try await session.subscriptionSearch(library,site:found,dimension:dimension,target:value,confirmation:$0)}}
+        try Task.checkCancellation();query=resolved;site=found
+      }catch{if !Task.isCancelled{self.error=siteMessage(error)}}
+    }.siteConfirmation(prompt,tr:tr)
+  }
+}
+
+@MainActor private struct AppleSubscriptionPosts:View{
+  let session:ProgressSession
+  let library:SourceLibrary
+  let site:InstalledSite
+  let value,label,locale:String
+  let incognito:Bool
+  let tr:(String)->String
+  let close:()->Void
+  @StateObject private var prompt=SitePrompt()
+  @State private var rows:[SubscriptionPostSummary]=[]
+  @State private var cursor:String?
+  @State private var visited=Set<String>()
+  @State private var more=false
+  @State private var replacement=true
+  @State private var loading=true
+  @State private var error:String?
+  @State private var retry=0
+  @State private var filter="all"
+  @State private var reveal=false
+  @State private var hidePreview=false
+  @State private var confirm=false
+  @State private var album:Data?
+  @State private var shorts=false
+  @State private var offersShorts=false
+  @State private var clipIndex=0
+  @State private var post:SiteWork?
+  @State private var opening:String?
+  @State private var failedOpen:String?
+  private let modes=[("all","全部"),("image","图片"),("video","视频"),("text","纯文本"),("media","仅有媒体")]
+  private var visible:[SubscriptionPostSummary]{rows.filter{$0.matches(filter) && (!hidePreview || !$0.onlyPreview)}}
+  private struct Clip{let owner,title,id:String}
+  private var clips:[Clip]{rows.filter{!hidePreview || !$0.onlyPreview}.flatMap{r in r.videoIDs.map{Clip(owner:r.id,title:r.title,id:$0)}}}
+  var body:some View{
+    Group{
+      if let post{
+        SiteDetails(session:session,library:library,site:site,workId:post.id,preview:nil,locale:locale,incognito:incognito,tr:tr,openedDetail:post,close:{self.post=nil})
+      }else if shorts{
+        VStack{
+          HStack{
+            Button(tr("返回")){shorts=false}
+            Spacer()
+            Button(tr("上一页")){clipIndex-=1}.disabled(clipIndex==0)
+            Button(tr("下一页")){clipIndex+=1}.disabled(clipIndex+1>=clips.count)
+          }.padding(.horizontal)
+          if clips.indices.contains(clipIndex){
+            let clip=clips[clipIndex]
+            MovieReader(key:ChapterKey(source:site.key,workId:clip.owner,chapterId:clip.id),title:clip.title,incognito:true,showBack:false,tr:tr,back:{shorts=false},library:library).id([site.key,clip.owner,clip.id])
+          }else if !loading{Text(tr("暂无内容"))}
+          if let error{Text(tr(error));Button(tr("重试")){retry+=1}}
+          else if loading{ProgressView()}
+          else if more{Button(tr("加载更多")){replacement=false;retry+=1}}
+        }
+      }else if let album{
+        SiteAlbumPage(session:session,library:library,site:site,scope:album,locale:locale,incognito:incognito,tr:tr){self.album=nil}
+      }else{
+        List{
+          Button(tr("返回"),action:close);Text(label).font(.headline)
+          HStack{
+            Button(tr("刷新")){replacement=true;retry+=1}.disabled(loading)
+            if site.album{Button(tr("相册")){album=try? JSONEncoder().encode(["target":value])}}
+            if offersShorts{Button(tr("短视频模式")){clipIndex=0;shorts=true}}
+          }.buttonStyle(.borderless)
+          Picker(tr("筛选"),selection:$filter){ForEach(modes.indices,id:\.self){i in Text(tr(modes[i].1)).tag(modes[i].0)}}
+          Button(tr(reveal ? "隐藏被过滤内容":"显示被过滤内容")){if reveal{toggle(false)}else{confirm=true}}
+          Button(tr(hidePreview ? "显示预览内容":"隐藏预览内容")){hidePreview.toggle()}
+          ForEach(visible){item in Button(item.title){error=nil;failedOpen=nil;opening=item.id}}
+          if let error{Text(tr(error));Button(tr("重试")){
+            if let failedOpen {opening=failedOpen;self.failedOpen=nil;self.error=nil}else{retry+=1}
+          }}
+          else if loading{ProgressView()}
+          else if more{Button(tr("加载更多")){replacement=false;retry+=1}}
+          else if visible.isEmpty{Text(tr("暂无内容"))}
+        }
+      }
+    }.task(id:site.key){
+      do{let offered=try await session.hasSubscriptionShorts(library,source:site.key);try Task.checkCancellation();offersShorts=offered}catch{}
+    }.task(id:retry){
+      let replace=replacement;let token=replace ? nil:cursor
+      loading=true;error=nil
+      defer{if !Task.isCancelled{loading=false}}
+      do{
+        let batch=try await prompt.perform{try await session.subscriptionPosts(library,site:site,target:value,cursor:token,reveal:reveal,confirmation:$0)}
+        try Task.checkCancellation()
+        var progress=replace ? Set<String>():visited
+        if let next=batch.next,!progress.insert(next).inserted{throw SiteReadError.malformed}
+        rows=SourceResultsMerge.page(rows,batch.rows,replace:replace,id:\.id);visited=progress;cursor=batch.next;more=batch.next != nil
+      }catch{if !Task.isCancelled{self.error=siteMessage(error)}}
+    }.task(id:opening){
+      guard let id=opening,let row=rows.first(where:{$0.id==id}) else{return}
+      do{let w=try await session.openSubscriptionPost(row,site:site.key);try Task.checkCancellation();post=w;opening=nil}
+      catch{if !Task.isCancelled{self.error=siteMessage(error);failedOpen=id;opening=nil}}
+    }.siteConfirmation(prompt,tr:tr).alert(tr("内容已屏蔽"),isPresented:$confirm){
+      Button(tr("取消"),role:.cancel){};Button(tr("继续")){toggle(true)}
+    }
+  }
+  private func toggle(_ value:Bool){opening=nil;failedOpen=nil;post=nil;rows=[];visited=[];cursor=nil;more=false;reveal=value;replacement=true;retry+=1}
 }
 
 private struct SubscriptionDraft: Identifiable {

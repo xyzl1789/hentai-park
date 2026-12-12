@@ -1,126 +1,486 @@
 package com.hentaipark.hentai_park
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.text.rememberTextMeasurer
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import uniffi.park_ffi.StorageException
 
 internal val dimensionLabels = mapOf("all" to "全部", "twoD" to "二次元", "threeD" to "三次元")
 internal val mediaLabels = mapOf("all" to "全部", "image" to "图片", "video" to "视频", "voice" to "音声", "other" to "其他")
 
+internal fun homeScopeSummary(prefs: ReaderPreferences): String =
+    prefs.tr(
+        "聚合搜索：{dimension}、{media}",
+        mapOf(
+            "dimension" to prefs.tr(if (prefs.homeDimension == "all") "全部内容" else dimensionLabels.getValue(prefs.homeDimension)),
+            "media" to prefs.tr(if (prefs.homeMedia == "all") "全部类型" else mediaLabels.getValue(prefs.homeMedia)),
+        ),
+    )
+
+internal fun activeScopeFilterText(prefs: ReaderPreferences): String = buildList {
+    if (prefs.homeDimension != "all") add(prefs.tr(dimensionLabels.getValue(prefs.homeDimension)))
+    if (prefs.homeMedia != "all") add(prefs.tr(mediaLabels.getValue(prefs.homeMedia)))
+}.joinToString(" · ")
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun DomainScopes(prefs: ReaderPreferences, current: String, select: (String) -> Unit) {
+internal fun HomeBar(
+    prefs: ReaderPreferences,
+    onHome: () -> Unit,
+    onRankings: () -> Unit,
+    onReverseSearch: () -> Unit,
+    onSearch: () -> Unit,
+    onOpenScope: () -> Unit,
+    onAllSites: () -> Unit,
+    onTranslate: () -> Unit,
+    showBlocked: Boolean,
+    onToggleBlocked: () -> Unit,
+    onTavern: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    var menuExpanded by remember { mutableStateOf(false) }
+    val activeScope = activeScopeFilterText(prefs)
+    val density = LocalDensity.current
+    val compactTop = density.fontScale <= 1.25f
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = ParkGap.page, vertical = ParkGap.xs),
+        shape = RoundedCornerShape(24.dp),
+        color = colors.surfaceContainerLow,
+        border = BorderStroke(0.8.dp, colors.outlineVariant),
+    ) {
+        FlowRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .heightIn(min = if (compactTop) 44.dp else 48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel = prefs.tr("返回主页"),
+                        onClick = onHome,
+                    )
+                    .padding(end = 8.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Text(
+                    text = "HentaiPark",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontFamily = FontFamily.Serif,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                    color = colors.onSurface,
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(0.dp),
+            ) {
+                IconButton(onClick = onRankings) {
+                    Icon(
+                        painterResource(R.drawable.ranking_action),
+                        contentDescription = prefs.tr("排行"),
+                        modifier = Modifier.size(20.dp),
+                        tint = colors.onSurfaceVariant,
+                    )
+                }
+                IconButton(onClick = onReverseSearch) {
+                    Icon(
+                        painterResource(R.drawable.image_search_action),
+                        contentDescription = prefs.tr("搜图"),
+                        modifier = Modifier.size(20.dp),
+                        tint = colors.onSurfaceVariant,
+                    )
+                }
+                IconButton(onClick = onSearch) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .background(colors.secondaryContainer, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            painterResource(R.drawable.search_action),
+                            contentDescription = prefs.tr("搜索"),
+                            modifier = Modifier.size(18.dp),
+                            tint = colors.onSecondaryContainer,
+                        )
+                    }
+                }
+                Box {
+                    IconButton(onClick = { menuExpanded = true }) {
+                        Icon(
+                            painterResource(R.drawable.more_action),
+                            contentDescription = prefs.tr("更多"),
+                            modifier = Modifier.size(20.dp),
+                            tint = colors.onSurfaceVariant,
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (activeScope.isEmpty()) prefs.tr("筛选")
+                                    else "${prefs.tr("筛选")} · $activeScope",
+                                )
+                            },
+                            leadingIcon = { Icon(painterResource(R.drawable.tune), null, Modifier.size(20.dp)) },
+                            onClick = { menuExpanded = false; onOpenScope() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(prefs.tr("全部站点")) },
+                            leadingIcon = { Icon(painterResource(R.drawable.nav_discovery), null, Modifier.size(20.dp)) },
+                            onClick = { menuExpanded = false; onAllSites() },
+                        )
+                        HorizontalDivider(color = colors.outlineVariant)
+                        DropdownMenuItem(
+                            text = { Text(prefs.tr("内容翻译")) },
+                            leadingIcon = { Icon(painterResource(R.drawable.translate_action), null, Modifier.size(20.dp)) },
+                            onClick = { menuExpanded = false; onTranslate() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(prefs.tr(if (showBlocked) "隐藏已屏蔽内容" else "显示已屏蔽内容")) },
+                            leadingIcon = {
+                                Icon(
+                                    painterResource(if (showBlocked) R.drawable.visibility_off else R.drawable.visibility),
+                                    null,
+                                    Modifier.size(20.dp),
+                                )
+                            },
+                            onClick = { menuExpanded = false; onToggleBlocked() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(prefs.tr("酒馆")) },
+                            leadingIcon = { Icon(painterResource(R.drawable.settings_read), null, Modifier.size(20.dp)) },
+                            onClick = { menuExpanded = false; onTavern() },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun DomainLinks(
+    prefs: ReaderPreferences,
+    current: String,
+    subscriptions: () -> Unit,
+    allSites: () -> Unit,
+    openScope: () -> Unit,
+    select: (String) -> Unit,
+) {
+    val domains = prefs.homeDomains
+    val row = rememberLazyListState()
+    LaunchedEffect(current, domains) {
+        val index = if (current.isEmpty()) 3 else domains.indexOf(current).let { if (it >= 0) it + 4 else 3 }
+        if (row.layoutInfo.visibleItemsInfo.none { it.index == index }) row.scrollToItem(index)
+    }
+    LazyRow(
+        state = row,
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = ParkGap.page, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        item(key = "subscriptions") {
+            ParkCapsuleChip(
+                label = prefs.tr("订阅"),
+                selected = false,
+                onClick = subscriptions,
+                isTab = false,
+            )
+        }
+        item(key = "all-sites") {
+            ParkCapsuleChip(
+                label = prefs.tr("全部站点"),
+                selected = false,
+                onClick = allSites,
+                isTab = false,
+            )
+        }
+        item(key = "links-divider") {
+            VerticalDivider(
+                modifier = Modifier.height(18.dp),
+                thickness = 1.dp,
+                color = MaterialTheme.colorScheme.outlineVariant,
+            )
+        }
+        item(key = "overview-all") {
+            ParkCapsuleChip(
+                label = prefs.tr("全部"),
+                selected = current.isEmpty(),
+                onClick = { select("") },
+                onLongClick = openScope,
+                isTab = true,
+            )
+        }
+        items(domains, key = { it }) { id ->
+            ParkCapsuleChip(
+                label = prefs.tr(domainNames[id] ?: id),
+                selected = current == id,
+                onClick = { select(id) },
+                onLongClick = openScope,
+                isTab = true,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun ActiveScopeBar(
+    prefs: ReaderPreferences,
+    current: String,
+    openSheet: () -> Unit,
+    select: (String) -> Unit,
+) {
+    val text = activeScopeFilterText(prefs)
+    if (text.isEmpty()) return
+    val scope = rememberCoroutineScope()
     var saving by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth().padding(horizontal = ParkGap.page, vertical = 2.dp)) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = colors.secondaryContainer,
+            contentColor = colors.onSecondaryContainer,
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = !saving, onClick = openSheet)
+                    .padding(start = 12.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(painterResource(R.drawable.tune), null, Modifier.size(16.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "${prefs.tr("筛选")} · $text",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    enabled = !saving,
+                    onClick = {
+                        saving = true
+                        scope.launch {
+                            try {
+                                prefs.setHomeScope("all", "all")
+                                if (current.isNotEmpty() && current !in prefs.homeDomains) select("")
+                                failed = false
+                            } catch (_: StorageException) {
+                                failed = true
+                            } finally {
+                                saving = false
+                            }
+                        }
+                    },
+                ) {
+                    Icon(
+                        painterResource(R.drawable.close_action),
+                        contentDescription = prefs.tr("重置"),
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+        if (failed) {
+            Text(
+                prefs.tr("保存失败，请重试"),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.error,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+internal fun HomeScopeSheet(
+    prefs: ReaderPreferences,
+    current: String,
+    select: (String) -> Unit,
+    dismiss: () -> Unit,
+) {
     val scope = rememberCoroutineScope()
+    var saving by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
     fun apply(dimension: String, media: String) {
         if (saving) return
         saving = true
         scope.launch {
             try {
                 prefs.setHomeScope(dimension, media)
-                if (current !in prefs.homeDomains) select("")
+                if (current.isNotEmpty() && current !in prefs.homeDomains) select("")
                 failed = false
-            } catch (_: StorageException) { failed = true }
-            finally { saving = false }
-        }
-    }
-    Column {
-        val phone = LocalConfiguration.current.smallestScreenWidthDp < 600
-        BoxWithConstraints(Modifier.fillMaxWidth().padding(start=16.dp,end=16.dp,top=if(phone) 8.dp else 0.dp,bottom=if(phone) 12.dp else 0.dp)) {
-            val measurer=rememberTextMeasurer()
-            val density=LocalDensity.current
-            val styles=MaterialTheme.typography
-            fun labelWidth(text:String, value:String) = with(density) {
-                (measurer.measure(prefs.tr(text),styles.labelMedium).size.width +
-                    measurer.measure(prefs.tr(value),styles.labelLarge.copy(fontWeight=FontWeight.SemiBold)).size.width).toDp() + 32.dp
-            }
-            val cell=(maxWidth-8.dp)/2-24.dp
-            val stacked=phone && (labelWidth("内容范围",dimensionLabels.getValue(prefs.homeDimension))>cell ||
-                labelWidth("媒体类型",mediaLabels.getValue(prefs.homeMedia))>cell)
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ScopeChoice("内容范围", prefs.homeDimension, dimensionLabels, prefs, !saving, Modifier.weight(1f),phone,stacked) { apply(it, prefs.homeMedia) }
-                ScopeChoice("媒体类型", prefs.homeMedia, mediaLabels, prefs, !saving, Modifier.weight(1f),phone,stacked) { apply(prefs.homeDimension, it) }
+            } catch (_: StorageException) {
+                failed = true
+            } finally {
+                saving = false
             }
         }
-        if (failed) Text(prefs.tr("保存失败，请重试"), Modifier.padding(horizontal = 12.dp))
     }
-}
-
-@Composable
-internal fun DomainLinks(prefs: ReaderPreferences, current: String, subscriptions: () -> Unit, select: (String) -> Unit) {
-    val domains = if (current.isEmpty()) prefs.homeDomains else listOf("") + prefs.homeDomains
-    val row = rememberLazyListState()
-    LaunchedEffect(current, domains) {
-        val index = if (current.isEmpty()) 0 else domains.indexOf(current) + 1
-        if (row.layoutInfo.visibleItemsInfo.none { it.index == index }) row.scrollToItem(index)
-    }
-    val phone=LocalConfiguration.current.smallestScreenWidthDp < 600
-    val topInset=if(phone) (4f*(LocalDensity.current.fontScale-1f).coerceIn(0f,1f)).dp else 0.dp
-    LazyRow(state = row, modifier = Modifier.fillMaxWidth().padding(start=16.dp,end=16.dp,top=topInset,bottom=if(phone) 8.dp else 0.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        item(key = "subscriptions") {
-            FilterChip(false, subscriptions, { Text(prefs.tr("订阅"),fontWeight=if(phone) FontWeight.Normal else null) }, modifier = Modifier.heightIn(min = 48.dp),shape=MaterialTheme.shapes.extraLarge)
-        }
-        items(domains, key = { it }) { id ->
-            FilterChip(current == id, { select(id) }, { Text(prefs.tr(domainNames[id] ?: "全部")) },
-                modifier = Modifier.heightIn(min = 48.dp),shape=MaterialTheme.shapes.extraLarge)
-        }
-    }
-}
-
-@Composable
-private fun ScopeChoice(title: String, value: String, labels: Map<String,String>, prefs: ReaderPreferences,
-                        enabled: Boolean, modifier: Modifier, phone: Boolean, stacked: Boolean, select: (String) -> Unit) {
-    var open by remember { mutableStateOf(false) }
-    Box(modifier) {
-        OutlinedButton(onClick = { open = true }, enabled = enabled, modifier = Modifier.fillMaxWidth().heightIn(min=48.dp),
-            shape=MaterialTheme.shapes.small,contentPadding=PaddingValues(horizontal=if(phone) 12.dp else 8.dp,vertical=if(phone) 8.dp else 4.dp)) {
-            if(phone) {
-                val heading:@Composable ()->Unit={ Text(prefs.tr(title),style=MaterialTheme.typography.labelMedium,fontWeight=FontWeight.Normal,maxLines=1,overflow=TextOverflow.Ellipsis) }
-                val choice:@Composable ()->Unit={
-                    Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(4.dp)) {
-                        Text(prefs.tr(labels.getValue(value)),Modifier.weight(1f,fill=false),
-                            style=MaterialTheme.typography.labelLarge,fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis)
-                        Icon(painterResource(R.drawable.dropdown_arrow),null,Modifier.size(20.dp))
+    val colors = MaterialTheme.colorScheme
+    ModalBottomSheet(
+        onDismissRequest = { if (!saving) dismiss() },
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = colors.surfaceContainerHigh,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = ParkGap.page, vertical = ParkGap.s)
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(ParkGap.m),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    prefs.tr("筛选"),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontFamily = FontFamily.Serif,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+                if (prefs.homeDimension != "all" || prefs.homeMedia != "all") {
+                    TextButton(
+                        enabled = !saving,
+                        onClick = { apply("all", "all") },
+                    ) {
+                        Text(prefs.tr("重置"))
                     }
                 }
-                if(stacked) Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(4.dp)) { heading();choice() }
-                else Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) { heading();choice() }
-            } else {
-            BoxWithConstraints(Modifier.weight(1f)) {
-                if(maxWidth/LocalDensity.current.fontScale>=128.dp) Row(verticalAlignment=Alignment.CenterVertically,
-                    horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-                    Text(prefs.tr(title),style=MaterialTheme.typography.labelSmall)
-                    Text(prefs.tr(labels.getValue(value)),style=MaterialTheme.typography.labelLarge)
-                } else Column {
-                    Text(prefs.tr(title),style=MaterialTheme.typography.labelSmall)
-                    Text(prefs.tr(labels.getValue(value)),style=MaterialTheme.typography.labelLarge)
+            }
+            Text(
+                prefs.tr("内容范围"),
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.onSurfaceVariant,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+                verticalArrangement = Arrangement.spacedBy(ParkGap.s),
+            ) {
+                dimensionLabels.forEach { (id, label) ->
+                    val chosen = prefs.homeDimension == id
+                    ScopeFilterChip(
+                        label = prefs.tr(label),
+                        selected = chosen,
+                        enabled = !saving,
+                        onClick = { apply(id, prefs.homeMedia) },
+                    )
                 }
             }
-            Icon(painterResource(R.drawable.dropdown_arrow),null,Modifier.size(18.dp))
+            Text(
+                prefs.tr("媒体类型"),
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.onSurfaceVariant,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+                verticalArrangement = Arrangement.spacedBy(ParkGap.s),
+            ) {
+                mediaLabels.forEach { (id, label) ->
+                    val chosen = prefs.homeMedia == id
+                    ScopeFilterChip(
+                        label = prefs.tr(label),
+                        selected = chosen,
+                        enabled = !saving,
+                        onClick = { apply(prefs.homeDimension, id) },
+                    )
+                }
             }
+            if (failed) {
+                Text(
+                    prefs.tr("保存失败，请重试"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.error,
+                )
+            }
+            Spacer(Modifier.height(ParkGap.s))
         }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            labels.forEach { (id, label) ->
-                val selected = value == id
-                DropdownMenuItem(text = { Text(prefs.tr(label)) },
-                    modifier = if (selected) Modifier.background(MaterialTheme.colorScheme.secondaryContainer) else Modifier,
-                    colors = MenuDefaults.itemColors(textColor = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface),
-                    onClick = { open = false; select(id) })
+    }
+}
+
+@Composable
+private fun ScopeFilterChip(
+    label: String,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Box(
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .clip(CircleShape)
+            .clickable(enabled = enabled, role = Role.RadioButton, onClick = onClick)
+            .semantics {
+                contentDescription = label
+                this.selected = selected
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = if (selected) colors.secondaryContainer else colors.surfaceContainerHighest,
+            contentColor = if (selected) colors.onSecondaryContainer else colors.onSurface,
+            border = if (selected) BorderStroke(1.dp, colors.primary) else null,
+        ) {
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 36.dp)
+                    .padding(horizontal = 16.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 1,
+                )
             }
         }
     }

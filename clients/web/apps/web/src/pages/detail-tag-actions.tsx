@@ -17,6 +17,34 @@ export function DetailTag({tag, navigate, more}: {tag: WorkTag; navigate: (path:
   </span>;
 }
 
+export function CombinedTagSearch({ tags, maxTerms, maxLength, navigate }: {
+  tags: readonly WorkTag[]; maxTerms?: number; maxLength?: number; navigate: (path: string) => void;
+}) {
+  const [selecting, setSelecting] = useState(false);
+  const [order, setOrder] = useState<string[]>([]);
+  const terms = new Map<string, WorkTag>();
+  for (const tag of tags) if (tag.searchTerm && !terms.has(tag.searchTerm)) terms.set(tag.searchTerm, tag);
+  if (terms.size < 2 || (maxTerms ?? 2) < 2) return null;
+  const selected = order.filter(term => terms.has(term));
+  const max = Math.min(maxLength ?? 512, 512);
+  const fits = (next: string[]) => next.length <= (maxTerms ?? terms.size) && next.join(' ').length <= max;
+  const close = () => { setSelecting(false); setOrder([]); };
+  if (!selecting) return <button type="button" className="chip" onClick={() => {setOrder([]);setSelecting(true);}}>{t('多选标签')}</button>;
+  return <fieldset className="tag-row"><legend>{t('多选标签')}</legend>
+    {[...terms].map(([term, tag]) => {
+      const checked = selected.includes(term);
+      const next = checked ? selected.filter(item => item !== term) : [...selected, term];
+      return <label key={term}><input type="checkbox" checked={checked} disabled={!checked && !fits(next)}
+        onChange={() => setOrder(next)} /><TranslatedTag {...tag} /></label>;
+    })}
+    <button type="button" className="chip" onClick={close}>{t('取消')}</button>
+    <button type="button" className="primary-link" disabled={selected.length < 2 || !fits(selected)} onClick={() => {
+      const first = terms.get(selected[0]);
+      if (first) { const href = tagHref({...first, keyword:selected.join(' ')}); close(); navigate(href); }
+    }}>{t('搜索')}</button>
+  </fieldset>;
+}
+
 export function DetailTagActions({tag, subscribable, navigate, close}: {
   tag: WorkTag; subscribable: boolean; navigate: (path: string) => void; close: () => void;
 }) {

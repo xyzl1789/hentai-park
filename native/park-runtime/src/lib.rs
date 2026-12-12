@@ -14,6 +14,7 @@ use std::sync::Arc;
 /// 由目标平台提供真实浏览器会话，供声明 `network.mode = "browser"` 的插件使用。
 /// 实现必须自行维持平台浏览器的 Cookie 分区，返回的响应仍由宿主校验最终地址和大小。
 pub trait BrowserTransport: Send + Sync {
+    fn close_session(&self, _source: &str, _session: &str) {}
     fn request(
         &self,
         source: &str,

@@ -8,7 +8,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.webkit.WebSettings
-import android.webkit.CookieManager
+import androidx.webkit.WebViewCompat
 import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -46,13 +46,6 @@ private data class MatchPage(val rows:List<JSONObject> = emptyList(),val busy:Bo
 
 private data class BrowserReversePending(val key:String,val query:ReverseQuery,val picture:SearchPicture)
 
-private fun browserMultipart(field:String,picture:SearchPicture):Pair<String,ByteArray>{
-    val boundary="----HentaiPark"+java.util.UUID.randomUUID().toString().replace("-","")
-    val head="--$boundary\r\nContent-Disposition: form-data; name=\"$field\"; filename=\"image.png\"\r\nContent-Type: image/png\r\n\r\n".toByteArray()
-    val tail="\r\n--$boundary--\r\n".toByteArray()
-    return "multipart/form-data; boundary=$boundary" to head+picture.png+tail
-}
-
 @Composable
 private fun BrowserReversePage(
     pending:BrowserReversePending,
@@ -65,6 +58,12 @@ private fun BrowserReversePage(
     var failed by remember(pending){mutableStateOf(false)}
     var sent by remember(pending){mutableStateOf(false)}
     var profile by remember(pending){mutableStateOf<String?>(null)}
+    var proxyReady by remember(pending, prefs.proxy) { mutableStateOf(false) }
+    LaunchedEffect(pending, prefs.proxy) {
+        val proxy = prefs.proxy
+        proxyReady = withContext(Dispatchers.IO) { WebViewProxy.apply(proxy) }
+        if (!proxyReady) failed = true
+    }
     val pageUrl=pending.query.browserUrl() ?: return
     val uploadUrl=pending.query.browserUploadUrl() ?: return
     val field=pending.query.browserFileField() ?: return
@@ -80,24 +79,36 @@ private fun BrowserReversePage(
             Column(Modifier.fillMaxSize().systemBarsPadding()){
                 Text(prefs.tr("图片反搜上传"),Modifier.padding(horizontal=16.dp),style=MaterialTheme.typography.titleMedium)
                 if(failed) Text(prefs.tr("反搜页面加载失败，请重试"),Modifier.padding(16.dp))
-                else AndroidView(factory={ctx->
+                else if (proxyReady) AndroidView(factory={ctx->
                     WebView(ctx).apply{
                         try{
                             profile=PlayerProfiles.open(this)
+                            installChallengeInput(this)
                             settings.javaScriptEnabled=true
                             settings.domStorageEnabled=true
                             settings.allowFileAccess=false
                             settings.allowContentAccess=false
                             settings.mixedContentMode=WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                            CookieManager.getInstance().setAcceptThirdPartyCookies(this,false)
+                            WebViewCompat.getProfile(this).cookieManager.setAcceptThirdPartyCookies(this,false)
                             webViewClient=object:WebViewClient(){
-                                override fun shouldOverrideUrlLoading(view:WebView,request:WebResourceRequest)=!allowed(request.url.toString())
+                                private var generation = 0L
+                                override fun shouldOverrideUrlLoading(view:WebView,request:WebResourceRequest)=!allowed(request.url.toString()) && !(!request.isForMainFrame && (request.url.toString() == "about:blank" || isCloudflareChallengeResource(request.url.toString())))
                                 override fun onPageStarted(view:WebView,url:String,icon:Bitmap?){
+                                    generation++
                                     if(!allowed(url)){view.stopLoading();failed=true}
                                 }
                                 override fun onPageFinished(view:WebView,url:String){
                                     if(!allowed(url)){failed=true;return}
-                                    val current=Uri.parse(url)
+                                    if (view.url != url) return
+                                    processDocument(view, url)
+                                }
+                                private fun processDocument(view:WebView,url:String){
+                                    val document = generation
+                                    val currentDocument = { !failed && view.isAttachedToWindow && generation == document && allowed(view.url.orEmpty()) }
+                                    observeChallengeInput(view,url,currentDocument)
+                                    waitForChallengeDocument(view,url,currentDocument) {
+                                    val finalUrl = view.url ?: return@waitForChallengeDocument
+                                    val current=Uri.parse(finalUrl)
                                     val isResult=current.path==resultPath && !current.getQueryParameter(resultQuery).isNullOrBlank()
                                     if(isResult && !sent){
                                         sent=true
@@ -105,14 +116,14 @@ private fun BrowserReversePage(
                                             try{
                                                 val html=org.json.JSONTokener(encoded).nextValue() as? String ?: throw IllegalStateException()
                                                 if(html.toByteArray(Charsets.UTF_8).size>4*1024*1024) throw IllegalStateException()
-                                                complete(url,html)
+                                                complete(finalUrl,html)
                                             }catch(_:Exception){failed=true}
                                         }
                                     }else if(!posted){
                                         posted=true
-                                        val (type,body)=browserMultipart(field,pending.picture)
                                         val bytes = pending.picture.png
                                         val encoded = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                                        val uploadToken = java.util.UUID.randomUUID().toString()
                                         val script = """
                                             (() => {
                                               const raw = atob(${JSONObject.quote(encoded)});
@@ -121,11 +132,15 @@ private fun BrowserReversePage(
                                               const form = new FormData();
                                               form.append(${JSONObject.quote(field)}, new Blob([data], {type:'image/png'}), 'image.png');
                                               fetch(${JSONObject.quote(uploadUrl)}, {method:'POST', body:form, credentials:'include'})
-                                                .then(async response => { const html = await response.text(); history.replaceState({}, '', response.url); document.open(); document.write(html); document.close(); })
+                                                .then(async response => { const html = await response.text(); history.replaceState({}, '', response.url); document.open(); document.write(html); document.close(); document.documentElement.setAttribute('data-park-reverse-upload', ${JSONObject.quote(uploadToken)}); })
                                                 .catch(() => { location.href = ${JSONObject.quote(uploadUrl)}; });
                                             })()
                                         """.trimIndent()
                                         evaluateJavascript(script, null)
+                                        waitForWrittenDocument(view, uploadToken, currentDocument) { writtenUrl ->
+                                            if (allowed(writtenUrl)) processDocument(view, writtenUrl) else failed = true
+                                        }
+                                    }
                                     }
                                 }
                                 override fun onReceivedError(view:WebView,request:WebResourceRequest,error:android.webkit.WebResourceError){if(request.isForMainFrame)failed=true}

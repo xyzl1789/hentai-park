@@ -990,6 +990,7 @@ export function ReaderPage({
     setSelectedMedia(undefined);
   }, [source, workId, chapterId]);
 
+  const authorEpoch = new URLSearchParams(window.location.search).get('authorEpoch');
   const persist = useCallback(
     (progress: ProgressState) => {
       if (progress.page === undefined) resumePosition.current = progress.position;
@@ -1002,7 +1003,7 @@ export function ReaderPage({
       queue.current = queue.current.catch(() => undefined).then(async () => {
         try {
           const saved = await api.saveHistory(identity.source, identity.workId, identity.chapterId, {
-            ...data,
+            ...data, ...(authorEpoch===null?{}:{authorEpoch}),
             version: progressVersions.current.get(progressKey),
           });
           if (saved.saved) progressVersions.current.set(progressKey, saved.version);
@@ -1019,7 +1020,7 @@ export function ReaderPage({
         }
       });
     },
-    [active, source, workId, chapterId, progressKey, mode, shared.incognito, state.data?.category, state.data?.blocks?.length, state.data?.pages?.length],
+    [active, source, workId, chapterId, progressKey, mode, authorEpoch, shared.incognito, state.data?.category, state.data?.blocks?.length, state.data?.pages?.length],
   );
 
   const pageSave = useRef<{ page: number; save: () => void } | undefined>(undefined);

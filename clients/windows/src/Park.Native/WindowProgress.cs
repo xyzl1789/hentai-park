@@ -35,7 +35,47 @@ public sealed class WindowProgress : IAsyncDisposable
         int pageLimit, string directory, string locale, CancellationToken cancellation = default) =>
         Run(request => store.ExportWindowsComic(source, work, chapters, format, pageLimit, directory, locale, request), cancellation);
 
+    public Task<NovelNote[]> NovelWorkNotesAsync(string source, string work, CancellationToken ct) =>
+        Run(_ => store.NovelWorkNotes(source, work), ct);
+
+    public Task ChangeNovelNoteAsync(ChapterKey chapter, NovelNote entry, long? expectedTime, bool remove, CancellationToken ct) =>
+        Run(_ => { store.ChangeNovelNote(chapter, entry, expectedTime, remove); return true; }, ct);
+
+    public Task<string> LiveRecordingsAsync(CancellationToken ct)=>Run(_=>store.LiveRecordings(),ct);
+    public Task<bool> DeleteRecordingAsync(string id,Func<string,bool> accepts,CancellationToken ct)=>
+        Run(_=>{if(!accepts(store.LiveRecordings()))return false;ct.ThrowIfCancellationRequested();store.DeleteRecording(id);return true;},ct);
     public Task<string> DictionaryInventoryAsync(CancellationToken ct) => Run(_ => store.DictionaryInventory(), ct);
+    public Task<TavernEntry[]> TavernCatalogAsync(CancellationToken ct) => Run(_ => store.TavernCatalog(), ct);
+    public Task<string> SavedTavernBookAsync(string id,CancellationToken ct) =>
+        Run(_ => store.TavernEditor(id,"lorebook",true).Content,ct);
+    public Task<TavernEditor> SavedTavernCharacterAsync(string id,CancellationToken ct) =>
+        Run(_ => store.TavernEditor(id,"character",true),ct);
+    public Task<string> ImportTavernCardAsync(byte[] bytes,CancellationToken ct) => Run(_ => store.ImportTavernCard(bytes),ct);
+    public Task<string> ImportTavernBookAsync(byte[] bytes,CancellationToken ct) => Run(_ => store.ImportTavernBook(bytes),ct);
+    public Task ImportTavernFileAsync(byte[] bytes,CancellationToken ct) =>
+        Run(_ => {store.ImportTavernFile(bytes);return true;},ct);
+    public Task<TavernEditor> ReadEditableLoreAsync(string? id,bool privateMode,CancellationToken ct)=>
+        Run(_=>store.TavernEditor(id,"lorebook",privateMode),ct);
+    public Task<bool> WriteLoreDraftAsync(string key,string content,string? prior,Action<Action> authorize,CancellationToken ct)=>
+        Run(_=>{bool wrote=false;authorize(()=>{ct.ThrowIfCancellationRequested();store.WriteTavernDraft(key,content,prior);wrote=true;});return wrote;},ct);
+    public Task<string> PublishLoreAsync(string? id,string key,string content,bool privateMode,bool copy,Action<Action> authorize,CancellationToken ct)=>
+        Run(_=>{string? saved=null;authorize(()=>{ct.ThrowIfCancellationRequested();saved=copy&&id!=null?store.CopyTavernCard(id,"lorebook",key,content,privateMode):store.SaveTavernCard(id,"lorebook",key,content,privateMode);});return saved??throw new InvalidOperationException("privacy_changed");},ct);
+    public Task<TavernChat> OpenTemporaryTavernChatAsync(string id,CancellationToken ct) =>
+        Run(_=>store.OpenTavernChat(id,true),ct);
+    public Task<string> ApplySavedTavernChangeAsync(string id,Action<Action> authorize,Func<TavernChat,string> change,CancellationToken ct) =>
+        Run(_=>{
+            string? result=null;
+            authorize(()=>{ct.ThrowIfCancellationRequested();using var chat=store.OpenTavernChat(id,false);result=change(chat);});
+            return result??throw new InvalidOperationException("session_privacy_changed");
+        },ct);
+    public Task<string> ReadTavernSessionAsync(string id,CancellationToken ct) =>
+        Run(_ => {using var chat=store.OpenTavernChat(id,true);return chat.Document();},ct);
+    public Task<byte[]> ExportTavernSessionAsync(string id,CancellationToken ct) =>
+        Run(_ => {using var chat=store.OpenTavernChat(id,true);return chat.ExportSession();},ct);
+    public Task PinTavernAsync(string id,bool pinned,CancellationToken ct) =>
+        Run(_ => {store.PinTavernResource(id,pinned);return true;},ct);
+    public Task DeleteTavernAsync(string id,CancellationToken ct) =>
+        Run(_ => {store.DeleteTavernResource(id);return true;},ct);
     public Task<byte[]?> DictionaryAsync(string source, string locale, CancellationToken ct) =>
         Run(_ => store.InstalledDictionary(source, locale), ct);
     public Task InstallDictionaryAsync(string source, string locale, byte[] bytes, CancellationToken ct) =>
@@ -83,6 +123,9 @@ public sealed class WindowProgress : IAsyncDisposable
         Run(request => store.CheckHostSubscription(id, hours, force, reader, request), ct);
 
     public Task<string> SubscriptionUpdatesAsync(CancellationToken ct) => Run(_ => store.SubscriptionUpdates(), ct);
+    public Task<string[]> KeywordsAsync(string[] scope,KeywordHistoryEdit edit,CancellationToken ct,Action<Action>? guard=null) =>
+        Run(_=>{if(guard is null)return store.KeywordHistory(scope,edit);string[] result=[];
+            guard(()=>result=store.KeywordHistory(scope,edit));return result;},ct);
     public Task<string> SubscriptionTargetsAsync(CancellationToken ct) => Run(_ => store.SubscriptionTargets(), ct);
     public Task<string> SubscriptionEventsAsync(long? time, string key, CancellationToken ct) =>
         Run(_ => store.SubscriptionEventPage(time, key, 101), ct);
@@ -93,6 +136,10 @@ public sealed class WindowProgress : IAsyncDisposable
     public Task<string?> SubscriptionPostTargetAsync(string key, string source, CancellationToken ct) =>
         Run(_ => store.SubscriptionPostTarget(key, source), ct);
     public Task<string> DueSubscriptionsAsync(CancellationToken ct) => Run(_ => store.DueHostSubscriptions(), ct);
+    public Task<bool> EditSubscriptionAsync(string id, string source, string dimension, string target, string label, CancellationToken ct) =>
+        Run(_ => store.EditHostSubscription(id, source, dimension, target, label), ct);
+    public Task SetSubscriptionOptionAsync(string id,bool? check,bool? notify,CancellationToken ct) =>
+        Run(_ => {store.SetSubscriptionOption(id,check,notify);return true;},ct);
     public Task RemoveSubscriptionAsync(string id, CancellationToken ct) => Run(_ => {store.RemoveSubscription(id); return true;}, ct);
     public Task ReadEventAsync(string id, CancellationToken ct) => Run(_ => {store.ReadSubscriptionEvent(id); return true;}, ct);
 
@@ -119,6 +166,8 @@ public sealed class WindowProgress : IAsyncDisposable
         Run(request=>store.CreateDesktopBackup(directory,timestamp,scope,library,settings,sources,registry,request),ct);
     public Task RestoreBackupAsync(string file,string registry,CancellationToken ct) =>
         Run(request=>{store.RestoreDesktopBackup(file,registry,request);return true;},ct);
+    public Task<string?> AutomaticBackupAsync(string dir,string stamp,string registry,CancellationToken ct) =>
+        Run(request=>store.AutomaticDesktopBackupIfDue(dir,stamp,registry,request),ct);
 
     private Task<T> Run<T>(Func<Request, T> action, CancellationToken token)
     {

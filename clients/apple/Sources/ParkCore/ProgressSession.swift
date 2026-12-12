@@ -233,11 +233,26 @@ public struct NovelPreferences: Decodable, Sendable {
     public let novelLetterSpacing: Double?
     public let novelLineHeight: Double?
     public let novelMargin: Double?
+    public let novelParagraphGap: Double?
+    public let novelIndent: Bool?
+    public let novelTheme: String?
+    public let novelMode:String?
+    public let novelOrientation:String?
+    public let novelShowStatus,novelTapToPage,novelAnimate,novelKeepScreenOn:Bool?
+    public let novelDim:Double?
+    public let novelSpeechRate,novelAutoScroll:Double?
+    public let novelBrightness: Double?
     public let translateEngine: String?
 }
 
 public enum NovelStyleChange: Sendable {
     case family(String), bold(Bool), justify(Bool), spacing(Double), leading(Double), margin(Double)
+    case gap(Double), indent(Bool), theme(String)
+    case readingMode(String)
+    case readingOrientation(String)
+    case showStatus(Bool),tapToPage(Bool),animate(Bool),keepOn(Bool),dim(Double)
+    case speechRate(Double),autoSpeed(Double)
+    case brightness(Double)
 
     fileprivate func value() throws -> (String, String) {
         switch self {
@@ -248,6 +263,22 @@ public enum NovelStyleChange: Sendable {
         case let .spacing(v) where (0...4).contains(v): return ("novelLetterSpacing", String(v))
         case let .leading(v) where (1.2...2.8).contains(v): return ("novelLineHeight", String(v))
         case let .margin(v) where (8...48).contains(v): return ("novelMargin", String(v))
+        case let .gap(v) where (0...36).contains(v): return ("novelParagraphGap",String(v))
+        case let .indent(v): return ("novelIndent",String(v))
+        case let .showStatus(v):return ("novelShowStatus",String(v))
+        case let .tapToPage(v):return ("novelTapToPage",String(v))
+        case let .animate(v):return ("novelAnimate",String(v))
+        case let .keepOn(v):return ("novelKeepScreenOn",String(v))
+        case let .dim(v) where v.isFinite && (0...0.7).contains(v):return ("novelDim",String(v))
+        case let .speechRate(v) where v.isFinite && (0.2...0.8).contains(v):return ("novelSpeechRate",String(v))
+        case let .autoSpeed(v) where v.isFinite && (10...100).contains(v):return ("novelAutoScroll",String(v))
+        case let .brightness(v) where v == -1 || (v.isFinite && (0...1).contains(v)):return ("novelBrightness",String(v))
+        case let .readingMode(v) where ["paged","scroll"].contains(v):
+            return ("novelMode",String(decoding:try JSONEncoder().encode(v),as:UTF8.self))
+        case let .readingOrientation(v) where ["auto","portrait","landscape"].contains(v):
+            return ("novelOrientation",String(decoding:try JSONEncoder().encode(v),as:UTF8.self))
+        case let .theme(v) where ["paper","white","green","dark","system"].contains(v):
+            return ("novelTheme",String(decoding: try JSONEncoder().encode(v),as: UTF8.self))
         default: throw CocoaError(.coderInvalidValue)
         }
     }
@@ -355,6 +386,7 @@ public actor ProgressSession {
             #endif
         }.value
         try Task.checkCancellation()
+        try? await AppleRuntimeDiagnostics.shared.start(directory)
         return ProgressSession(store: store, directory: directory)
     }
 
@@ -379,6 +411,17 @@ public actor ProgressSession {
 
     public func privacySettings() async throws -> LibraryPrivacy {
         try await preferences(LibraryPrivacy.self)
+    }
+
+    public func shortVideoLimits() async throws -> (preload: Int, retained: Int) {
+        struct Limits: Decodable, Sendable { let shortVideoPreloadCount, shortVideoRetainedCount: Int? }
+        let value = try await preferences(Limits.self)
+        return (min(20, max(0, value.shortVideoPreloadCount ?? 2)), min(5, max(0, value.shortVideoRetainedCount ?? 2)))
+    }
+
+    public func setShortVideoLimit(preload: Bool, value: Int) async throws {
+        guard (0...(preload ? 20 : 5)).contains(value) else { throw CocoaError(.coderInvalidValue) }
+        try await run { store, _ in try store.savePreference(name: preload ? "shortVideoPreloadCount" : "shortVideoRetainedCount", json: String(value)) }
     }
 
     public func readChapterIDs(source: String, work: String) async throws -> Set<String> {
@@ -451,7 +494,18 @@ public actor ProgressSession {
     }
 
     public func setIncognito(_ enabled: Bool) async throws {
-        try await run { store, _ in try store.savePreference(name: "incognito", json: enabled ? "true" : "false") }
+        await AuthorPlaylistFiles.shared.changingPrivacy(directory, begin: true)
+        do { try await run { store, _ in try store.savePreference(name: "incognito", json: enabled ? "true" : "false") } }
+        catch { await AuthorPlaylistFiles.shared.changingPrivacy(directory, begin: false); throw error }
+        await AuthorPlaylistFiles.shared.changingPrivacy(directory, begin: false)
+    }
+
+    public func saveAuthorVideoPosition(_ value: MediaPosition, permission: AuthorPlaylistPermission) async throws {
+        guard let store else { throw CancellationError() }
+        let request = Request()
+        try await withTaskCancellationHandler {
+            try await AuthorPlaylistFiles.shared.savePosition(value, store: store, root: directory, permission: permission, request: request)
+        } onCancel: { request.cancel() }
     }
 
     public func setPrivacyPreference(_ name: String, enabled: Bool) async throws {
@@ -518,6 +572,25 @@ public actor ProgressSession {
         await MainActor.run { NotificationCenter.default.post(name: .parkHistoryChanged, object: nil) }
     }
 
+    public func historyPositionsByWork() async throws -> [LibraryWorkID: HistoryPosition] {
+        try await run { store, _ in
+            var result = [LibraryWorkID: HistoryPosition]()
+            for entry in try store.historyPositions() {
+                result[LibraryWorkID(source: entry.source, work: entry.work)] = entry
+            }
+            return result
+        }
+    }
+
+    public nonisolated static func historyResumeChapter(_ work: LibraryWork, _ p: HistoryPosition?) -> String? {
+        guard let p, p.source == work.source, p.work == work.workId, p.timeMs == work.historyMs else { return nil }
+        if work.source == "tavern-session" { return work.workId }
+        guard ["comic","novel","bundle","video","voice"].contains(work.media), work.contentDomain != "live",
+              p.pageCount > 0 || p.position != nil || ["video","voice"].contains(work.media) else { return nil }
+        if let id = work.historyChapter, !id.isEmpty { return id }
+        return work.chapters.first?.id
+    }
+
     public func historyGrid() async throws -> Bool {
         struct Layout: Decodable, Sendable { let historyDisplay: String? }
         return try await preferences(Layout.self).historyDisplay == "grid"
@@ -565,6 +638,28 @@ public actor ProgressSession {
     public func shelfGrid() async throws -> Bool {
         struct Layout: Decodable, Sendable { let libraryDisplay: String? }
         return try await preferences(Layout.self).libraryDisplay != "list"
+    }
+
+    public func downloadDisplayMode() async throws -> String {
+        struct Mode:Decodable,Sendable {let downloadDisplay:String?}
+        return try await preferences(Mode.self).downloadDisplay == "grid" ? "grid" : "list"
+    }
+    /// 只提供原作品行的匿名 HTTPS 封面提示；真正读取仍需 sourceImages 的来源、地址及重定向验证。
+    public func downloadCoverDescriptor(_ work: LibraryWork) async throws -> (String,Bool)? {
+        guard work.source != "local",work.media != "bundle" else{return nil}
+        return try await run{store,_ in
+            guard let raw=try store.storedWork(source:work.source,work:work.workId),
+                  let row=try JSONSerialization.jsonObject(with:Data(raw.utf8)) as? [String:Any],
+                  let address=row["cover"] as? String,address.utf8.count<=16384,!address.contains("\\"),
+                  !address.unicodeScalars.contains(where:{CharacterSet.controlCharacters.contains($0) || CharacterSet.whitespacesAndNewlines.contains($0)}),
+                  let c=URLComponents(string:address),c.scheme?.lowercased()=="https",c.user==nil,c.password==nil,
+                  c.host?.isEmpty==false else{return nil}
+            return (address,row["coverBlurred"] as? Bool == true)
+        }
+    }
+    public func setDownloadDisplayMode(_ mode:String)async throws{
+        guard mode=="grid" || mode=="list" else{throw StorageError.Conflict}
+        try await run{store,_ in try store.savePreference(name:"downloadDisplay",json:mode=="grid" ? "\"grid\"" : "\"list\"")}
     }
 
     public func setShelfGrid(_ enabled: Bool) async throws {
@@ -648,6 +743,45 @@ public actor ProgressSession {
         try await run { _, request in try images.image(index: index, crop: crop, preload: false, request: request) }
     }
 
+    public func readerImageOptions() async throws -> (concurrency:Int,preload:Int,deleteAfterRead:Bool) {
+        struct Config:Decodable,Sendable {let imageConcurrency,preloadPages:Int?;let deleteAfterRead:Bool?}
+        let value=try await preferences(Config.self)
+        return (min(12,max(2,value.imageConcurrency ?? 6)),min(10,max(0,value.preloadPages ?? 4)),value.deleteAfterRead == true)
+    }
+    public func setReaderImageConcurrency(_ n:Int) async throws {
+        guard (2...12).contains(n) else {throw CocoaError(.coderInvalidValue)}
+        try await run {store,_ in try store.savePreference(name:"imageConcurrency",json:String(n))}
+    }
+    public func setReaderPreloadPages(_ n:Int) async throws {
+        guard (0...10).contains(n) else {throw CocoaError(.coderInvalidValue)}
+        try await run {store,_ in try store.savePreference(name:"preloadPages",json:String(n))}
+    }
+    public func setDeleteAfterRead(_ enabled:Bool) async throws {
+        guard let store else{throw CancellationError()}
+        try await AuthorPlaylistFiles.shared.setDeleteAfterRead(enabled,store:store)
+    }
+    /// Only future sheet indexes, never creates a reading or completion event.
+    public func prefetchComicPages(_ images:ChapterImages,after current:Int32,crop:Bool) async throws {
+        let n=try await readerImageOptions().preload
+        guard n>0,current>=0 else{return}
+        try await run {_,request in
+            let first=Int64(current)+1,end=min(Int64(images.count()),first+Int64(n))
+            guard first<end else{return}
+            for index in first..<end {
+                try Task.checkCancellation()
+                _=try images.image(index:Int32(index),crop:crop,preload:true,request:request)
+            }
+        }
+    }
+    /// Call only after the selected comic page or novel anchor was actually displayed.
+    public func turnReaderPage(_ turn:PageTurn) async throws -> ChapterProgress {
+        guard let store else{throw CancellationError()}
+        let access=try await authorPlaylistPermission(), request=Request()
+        return try await withTaskCancellationHandler {
+            try await AuthorPlaylistFiles.shared.commitReaderTurn(turn,store:store,root:directory,permission:access,request:request)
+        } onCancel:{request.cancel()}
+    }
+
     public func turnPage(_ turn: PageTurn) async throws -> ChapterProgress {
         try await run { try $0.turnPage(turn: turn, request: $1) }
     }
@@ -705,6 +839,83 @@ public struct FavoriteCardInfo: Decodable, Sendable {
     public let added, updated, unread: Int64
     public let downloaded, oneShot: Bool
     public let cover: String?
+}
+
+// The same actor that changes the privacy epoch performs the final check and synchronous disk write.
+private extension AuthorPlaylistFiles {
+    func cacheNovel(_ passage: TranslatedPassage, text: String, locale: String, engine: String,
+                    root: URL, store: ProgressStore, permission: AuthorPlaylistPermission) throws {
+        try Task.checkCancellation()
+        guard try allows(root, permission) else { return }
+        try store.saveNovelTranslation(text: text, locale: locale, engine: engine, passages: [passage])
+    }
+}
+
+public extension ProgressSession {
+    func novelTranslator(document: NovelDocument, locale: String, engine: String,
+                         temporary: Bool) async throws -> AppleNovelTranslation {
+        guard !locale.isEmpty, !engine.isEmpty else { throw SiteReadError.malformed }
+        let access = temporary ? nil : try await authorPlaylistPermission()
+        let store: ProgressStore = try await run { store, _ in store }
+        return AppleNovelTranslation(document: document, locale: locale, engine: engine,
+                                    root: directory, store: store, permission: access)
+    }
+}
+
+/// Each call translates at most one source range. Never starts a network request on opening a reader.
+public actor AppleNovelTranslation {
+    private let text: String, locale: String, engine: String, root: URL, store: ProgressStore
+    private let permission: AuthorPlaylistPermission?
+    private let ranges: [NovelTranslationRange]
+    private var passages: [Int32: TranslatedPassage] = [:]
+    private var busy = false
+    private var unsaved: TranslatedPassage?
+    fileprivate init(document: NovelDocument, locale: String, engine: String, root: URL,
+                     store: ProgressStore, permission: AuthorPlaylistPermission?) {
+        text = document.text; self.locale = locale; self.engine = engine; self.root = root
+        self.store = store; self.permission = permission
+        ranges = novelTranslationRanges(text: document.text)
+        let valid = Dictionary(uniqueKeysWithValues: ranges.map { ($0.start, $0.end) })
+        for p in document.translation where !p.translation.isEmpty {
+            if let start = Int32(exactly: p.start), let end = Int32(exactly: p.end), valid[start] == end { passages[start] = p }
+        }
+    }
+    public func snapshot() -> [TranslatedPassage] { passages.values.sorted { $0.start < $1.start } }
+    private func pending(_ anchor: Int32?) -> [NovelTranslationRange] {
+        ranges.filter { r in
+            guard passages[r.start] == nil else { return false }
+            guard let anchor else { return true }
+            return Int64(r.end) > Int64(anchor) - 800 && Int64(r.start) < Int64(anchor) + 2400
+        }
+    }
+    public func remaining(near anchor: Int32?) -> Int { pending(anchor).count }
+    private func flush() async throws {
+        if let p = unsaved, let permission {
+            try await AuthorPlaylistFiles.shared.cacheNovel(p, text: text, locale: locale, engine: engine,
+                                                            root: root, store: store, permission: permission)
+        }
+        unsaved = nil
+    }
+    public func step(near anchor: Int32?, translate: @Sendable (String) async throws -> String) async throws -> Bool {
+        guard !busy else { throw StorageError.Conflict }
+        busy = true; defer { busy = false }
+        try Task.checkCancellation()
+        try await flush()
+        let candidates = pending(anchor)
+        let next: NovelTranslationRange?
+        if let a = anchor {
+            next = candidates.min { abs(Int64($0.start) - Int64(a)) < abs(Int64($1.start) - Int64(a)) }
+        } else { next = candidates.first }
+        guard let r = next else { return false }
+        let piece = (text as NSString).substring(with: NSRange(location: Int(r.start), length: Int(r.end-r.start)))
+        let translated = try await translate(piece)
+        try Task.checkCancellation()
+        guard !translated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw SiteReadError.malformed }
+        let p = TranslatedPassage(start: Int64(r.start), end: Int64(r.end), translation: translated)
+        passages[r.start] = p; unsaved = p
+        try await flush()
+        return true
+    }
 }
 
 public struct ShelfPreferences: Codable, Sendable {

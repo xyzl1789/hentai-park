@@ -4,11 +4,23 @@ import SwiftUI
 @MainActor struct SiteSettingsPage: View {
   let session: ProgressSession
   let library: SourceLibrary
-  let site: InstalledSite
+  let site: (key: String, name: String?)
+  let management: Bool
   let locale: String
   let tr: (String) -> String
   var changed: (() -> Void)? = nil
   var signedIn: (() -> Void)? = nil
+  init(session: ProgressSession, library: SourceLibrary, site: InstalledSite, locale: String,
+       tr: @escaping (String) -> String, changed: (() -> Void)? = nil, signedIn: (() -> Void)? = nil) {
+    self.session = session; self.library = library; self.site = (site.key, site.name)
+    self.locale = locale; self.tr = tr; self.changed = changed; self.signedIn = signedIn
+    management = false
+  }
+  init(session: ProgressSession, library: SourceLibrary, managed: ProgressSession.ManagedSite,
+       locale: String, tr: @escaping (String) -> String) {
+    self.session = session; self.library = library; self.site = (managed.id, managed.name)
+    self.locale = locale; self.tr = tr; management = true
+  }
   @Environment(\.dismiss) private var dismiss
   @Environment(\.privacyObscured) private var obscured
   @State private var settings: SiteSettings?
@@ -50,7 +62,7 @@ import SwiftUI
     .opacity(obscured ? 0 : 1).accessibilityHidden(obscured)
     .task(id: attempt) {
       do {
-        let result = try await session.siteSettings(library, source: site.key, locale: locale)
+        let result = try await session.siteSettings(library, source: site.key, locale: locale, management: management)
         try Task.checkCancellation()
         settings = result; state = result.state; account = result.account; error = nil
       } catch { if !Task.isCancelled { self.error = siteMessage(error) } }
@@ -68,8 +80,9 @@ import SwiftUI
   }
 
   private func overview(_ settings: SiteSettings) -> some View {
-    List {
-      if let form = settings.login {
+    let options = settings.options.filter { !management || (!$0.isPrivate && $0.key != "managedAccount") }
+    return List {
+      if !management, let form = settings.login {
         Section(header: Text(tr("站点账号"))) {
           if let account, account.loggedIn {
             Text(account.name.isEmpty ? tr("已登录") : account.name)
@@ -79,9 +92,9 @@ import SwiftUI
           }
         }
       }
-      if !settings.options.isEmpty {
+      if !options.isEmpty {
         Section(header: Text(tr("站点设置"))) {
-          ForEach(settings.options) { option in
+          ForEach(options) { option in
             let label = settings.localized(option.label ?? option.key)
             let value = state?.values[option.key] ?? option.defaultValue
             if option.type == "switch" {
@@ -154,7 +167,7 @@ import SwiftUI
 
   private func save(_ option: PluginOption, _ value: PluginOptionValue) {
     perform {
-      state = try await session.changeSiteOption(library, source: site.key, key: option.key, value: value)
+      state = try await session.changeSiteOption(library, source: site.key, key: option.key, value: value, management: management)
       editing = nil; draft = ""; changed?()
     }
   }

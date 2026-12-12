@@ -8,6 +8,7 @@ import { TavernAssetEditor } from './tavern-editor.js';
 import { useMediaGrant } from './media-grant.js';
 import { TavernChat } from './tavern-chat.js';
 import { WorldbookTermPacks } from './worldbook-controls.js';
+import { MediaLightboxModal, type LightboxMediaItem } from './shared/media-lightbox.js';
 import { useOpenedSubscription } from './subscription-navigation.js';
 
 type Row = Record<string, unknown>;
@@ -197,9 +198,20 @@ function PostCard({ post, standalone = false }: { post: Row; standalone?: boolea
   const Heading = standalone ? 'h1' : 'h2';
   const [active, setActive] = useState('');
   const [reveal, setReveal] = useState(false);
+  const [selected, setSelected] = useState<{ source: unknown; postId: unknown; mediaId: string }>();
+  const opener = useRef<HTMLButtonElement | null>(null);
+  const closeGallery = useCallback(() => {
+    setSelected(undefined);
+    const target = opener.current;
+    opener.current = null;
+    requestAnimationFrame(() => {
+      if (target?.isConnected) target.focus({ preventScroll: true });
+    });
+  }, []);
   useEffect(() => {
     setReveal(false);
     setActive('');
+    setSelected(undefined);
   }, [post.source, post.id, post.blocked, post.media]);
   if (post.blocked && !reveal) {
     return (
@@ -212,6 +224,26 @@ function PostCard({ post, standalone = false }: { post: Row; standalone?: boolea
     );
   }
   const media = Array.isArray(post.media) ? (post.media as Row[]) : [];
+  const gallery: LightboxMediaItem[] = standalone ? media.flatMap((item) => {
+    if ((item.hiddenByPreferences && !reveal) || item.blurred || (post.locked && !item.previewOnly)
+      || (item.type !== 'image' && item.type !== 'video') || !item.mediaAuthorization) return [];
+    return [{ id: String(item.id), type: item.type, authorization: item.mediaAuthorization as MediaTokenRequest,
+      format: typeof item.format === 'string' ? item.format : undefined, caption: item.previewOnly ? t('仅原站公开预览') : undefined }];
+  }) : [];
+  const galleryIndex = selected && selected.source === post.source && selected.postId === post.id
+    ? gallery.findIndex(item => item.id === selected.mediaId) : -1;
+  const openGallery = (mediaId: string, button: HTMLButtonElement) => {
+    opener.current = button;
+    setActive('');
+    setSelected({ source: post.source, postId: post.id, mediaId });
+  };
+  const trigger = (item: Row, image: boolean) => {
+    const index = gallery.findIndex(entry => entry.id === String(item.id));
+    if (index < 0) return null;
+    const label = t('浏览相册') + ' · ' + (index + 1) + ' / ' + gallery.length;
+    return <button type="button" className={image ? 'post-gallery-open' : 'chip'} aria-label={label}
+      onClick={event => openGallery(String(item.id), event.currentTarget)}>{image ? null : label}</button>;
+  };
   return (
     <article className="feed-item" aria-label={String(post.title ?? t('帖子'))}>
       <Heading title={String(post.title ?? post.id)}>{String(post.title ?? post.id)}</Heading>
@@ -240,7 +272,8 @@ function PostCard({ post, standalone = false }: { post: Row; standalone?: boolea
         ) : (
           <figure className="post-media" key={String(item.id)}>
             {item.type === 'image' ? (
-              <div style={item.blurred ? { filter: 'blur(12px)' } : undefined}>
+              <div className={standalone ? 'post-gallery-target' : undefined} style={item.blurred ? { filter: 'blur(12px)' } : undefined}>
+                {trigger(item, true)}
                 <ContentImage authorization={item.mediaAuthorization as MediaTokenRequest} alt={t('帖子图片')} />
               </div>
             ) : active === String(item.id) ? (
@@ -268,10 +301,14 @@ function PostCard({ post, standalone = false }: { post: Row; standalone?: boolea
                 </button>
               </>
             )}
+            {item.type === 'video' ? trigger(item, false) : null}
             {item.previewOnly ? <figcaption>{t('仅原站公开预览')}</figcaption> : null}
           </figure>
         ),
       )}
+      {galleryIndex >= 0 ? <MediaLightboxModal open title={String(post.title ?? post.id)} items={gallery} index={galleryIndex}
+        onIndexChange={index => setSelected({ source: post.source, postId: post.id, mediaId: gallery[index]!.id })}
+        onClose={closeGallery} /> : null}
       {(!post.locked && String(post.text ?? '').length > 0) || media.some((item) => !post.locked || item.previewOnly) ? (
         <details className="detail-secondary post-downloads">
           <summary>{t('下载')}</summary>
@@ -963,7 +1000,7 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
   const exportSaves = async () => {
     try {
       const data = await api.gameSavesExport(game.gameId);
-      const blob = new Blob([JSON.stringify(data.saves, null, 2)], { type: 'application/json' });
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
@@ -978,9 +1015,9 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
 
   const importSaves = async (file: File) => {
     try {
-      const parsed = JSON.parse(await file.text()) as Record<string, string>;
+      const parsed = JSON.parse(await file.text()) as Record<string, unknown>;
       const res = await api.gameSavesImport(game.gameId, parsed);
-      showToast(`${t('已导入存档条目：')}${res.imported}`, 'success');
+      showToast(`${t('已导入存档条目：')}${res.keys}`, 'success');
     } catch (err) {
       setError(errorText(err));
     }

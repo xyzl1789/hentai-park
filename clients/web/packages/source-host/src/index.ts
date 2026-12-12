@@ -30,6 +30,7 @@ import { requestPinnedStream } from './stream.js';
 import { hostAllowed, mediaRequestHeaders, redirectRequest, REDIRECT_STATUSES } from './transport-policy.js';
 import { configureSourceUserAgent, getSourceUserAgent, withDefaultUserAgent } from './user-agent.js';
 
+export { nativeCookieJar } from './native-cookie-backup.js';
 export {
   challengePage,
   chatRequest,

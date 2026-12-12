@@ -402,7 +402,7 @@ export function DiscoverPage({
 
       {!sitesOnly && searchable.length ? (
         <div className="discovery-search">
-          <SearchBox navigate={navigate} onSearch={search} />
+          <SearchBox navigate={navigate} historyCategory={category} onSearch={search} />
           <p className="muted">
             {category
               ? t(categoryLabels[category] ?? category)

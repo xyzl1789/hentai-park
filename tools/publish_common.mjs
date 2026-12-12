@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 
-const rawBase = 'https://raw.githubusercontent.com/drdon1234/Hentai-Park';
+const { officialRepositories } = JSON.parse(await readFile(new URL('../assets/public-contract.json', import.meta.url), 'utf8'));
+// 旧版客户端只识别改名前的索引条目前缀。新客户端在校验后使用当前仓库下载。
+const rawBase = officialRepositories.legacyBase;
 const matches = (pattern, value) => typeof value === 'string' && pattern.exec(value)?.[0] === value;
 export const isSourceKey = value => matches(/^[A-Za-z0-9_-]+$/, value) && value.length <= 100 && value !== '_app';
 export const isSha256 = value => matches(/^[a-fA-F0-9]{64}$/, value);

@@ -293,6 +293,11 @@ private extension View {
         }
     }
 
+    func setSelected(_ id: LibraryWorkID, to value: Bool) {
+        selecting = true
+        if value { selected.insert(id) } else { selected.remove(id) }
+    }
+
     func finishSelection() {
         selecting = false
         selected.removeAll()
@@ -330,8 +335,7 @@ private extension View {
                 VStack(alignment: .leading, spacing: 4) {
                     Button {
                         if options.selecting {
-                            if selected { options.selected.remove(work.libraryID) }
-                            else { options.selected.insert(work.libraryID) }
+                            options.setSelected(work.libraryID, to: !selected)
                         } else if localOnly {
                             expanded = expanded == work.libraryID ? nil : work.libraryID
                         } else { details(work) }
@@ -373,12 +377,83 @@ private extension View {
                         }
                     }
                 }.accessibilityElement(children: .contain)
+                    .contextMenu {
+                        Toggle(isOn: Binding(get: { options.selected.contains(work.libraryID) },
+                                             set: { options.setSelected(work.libraryID, to: $0) })) {
+                            Label(work.title, systemImage: "checkmark.circle")
+                        }
+                    }
+                    .accessibilityAction(named: Text(tr("批量选择") + " · " + work.title)) {
+                        options.setSelected(work.libraryID, to: !options.selected.contains(work.libraryID))
+                    }
         }
     }
 
     @ViewBuilder private func title(_ work: LibraryWork, selected: Bool) -> some View {
         if options.selecting { Label(work.title, systemImage: selected ? "checkmark.circle.fill" : "circle") }
         else { Text(work.title) }
+    }
+}
+
+enum DownloadTileAction: Equatable {
+    case resume(String), details, unavailable
+    static func resolve(grid: Bool, cover: Bool, canShowDetail: Bool, canRead: Bool,
+                        saved: String?, chapters: [String]) -> Self {
+        if grid == cover {
+            guard canRead, let first = chapters.first else { return .unavailable }
+            if let saved, chapters.contains(saved) { return .resume(saved) }
+            return .resume(first)
+        }
+        return canShowDetail ? .details : .unavailable
+    }
+}
+
+@MainActor struct DownloadArtwork: View {
+    let session: ProgressSession
+    let work: LibraryWork
+    let allowRemote: Bool
+    @State private var descriptor: (String, Bool)?
+
+    var body: some View {
+        Group {
+            if allowRemote, let descriptor {
+                ShelfCover(session: session, source: work.source, address: descriptor.0)
+                    .blur(radius: descriptor.1 ? 14 : 0)
+            } else {
+                Image(systemName: "arrow.down.doc").font(.title2).foregroundColor(.secondary)
+            }
+        }.accessibilityHidden(true)
+         .task(id: allowRemote) {
+             descriptor = nil
+             guard allowRemote else { return }
+             do {
+                 let value = try await session.downloadCoverDescriptor(work)
+                 try Task.checkCancellation()
+                 descriptor = value
+             } catch { }
+         }
+    }
+}
+
+@MainActor struct DownloadSelectionGesture: ViewModifier {
+    let grid: Bool
+    let work: LibraryWork
+    @ObservedObject var selection: DownloadSelection
+    let tr: (String) -> String
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if grid, !selection.selecting {
+            content.simultaneousGesture(LongPressGesture().onEnded { _ in select() })
+                .accessibilityAction(named: Text(tr("批量选择"))) { select() }
+        } else {
+            content.modifier(DownloadRowSelectionMenu(enabled: !grid, work: work, selection: selection, tr: tr))
+        }
+    }
+
+    private func select() {
+        guard !selection.selecting else { return }
+        selection.selected = [work.libraryID]
+        selection.selecting = true
     }
 }
 

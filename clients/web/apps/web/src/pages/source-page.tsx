@@ -11,6 +11,7 @@ import { PageHeader, StateView, errorMessage, useAsync, useServerVersion } from 
 import { usePreferences } from '../preferences.js';
 import { SearchTools } from '../search-tools.js';
 import ShortVideoPage from '../short-video.js';
+import {CollectAuthorQueue} from '../author-playlists.js';
 import { SourceManagement } from '../source-management.js';
 import { SourcePackageControls } from '../source-packages-controls.js';
 import { WorkCard, WorkGrid } from '../shared/work-card.js';
@@ -1255,6 +1256,7 @@ export function SourcePage({
         </button>
       </PageHeader>
 
+      {sourceInfo?.enabled && browseLink && browseParams.get('authorQueue')==='1' && browseParams.get('author') ? <CollectAuthorQueue source={source} url={browseLink} author={browseParams.get('author')!}/> : null}
       {result ? (
         <>
           {feeds.length ? (
@@ -1480,7 +1482,7 @@ export function SourcePage({
             />
           ) : null}
 
-          {account ? (
+          {details?.enabled === true && account ? (
             <form
               className="settings-panel"
               onSubmit={(event) => {
@@ -1532,7 +1534,7 @@ export function SourcePage({
             </form>
           ) : null}
 
-          <SourceManagement source={source} manifest={manifest} enabled={details?.enabled === true} />
+          {details?.installed !== false ? <SourceManagement key={source} source={source} manifest={manifest} enabled={details?.enabled === true} /> : null}
         </details>
       ) : null}
     </>

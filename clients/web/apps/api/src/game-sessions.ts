@@ -17,6 +17,7 @@ type Game = {
   workId: string;
   revision: string;
   storageId: string;
+  initialOrigin: string;
   context: Guarded;
   expires: number;
   controller: AbortController;
@@ -30,6 +31,7 @@ type Game = {
 export class GameSessions {
   private games = new Map<string, Game>();
   private profiles = new Set<string>();
+  private closingProfiles = new Map<string, { owner: string; done: Promise<void> }>();
   private opening = new Map<string, { source: string; owner: string; controller: AbortController }>();
   private timer: ReturnType<typeof setInterval>;
 
@@ -62,6 +64,8 @@ export class GameSessions {
     const controller = new AbortController();
     const storageId = contentText(descriptor.storageId, 512);
     const profile = this.path(source, storageId);
+    const closing = this.closingProfiles.get(profile);
+    if (closing?.owner === owner) await closing.done;
     if (this.profiles.has(profile)) {
       // If the same owner already has an open game on this profile, close the stale one first so reopening works cleanly!
       const stale = [...this.games.values()].find((g) => g.owner === owner && this.path(g.source, g.storageId) === profile);
@@ -80,7 +84,7 @@ export class GameSessions {
         domains: [],
         navigationDomains: domains,
         frameDomains: domains,
-        resourceDomains: [...domains, ...this.catalog.manifest(source).domains],
+        resourceDomains: [...domains, ...this.catalog.manifest(source).domains, ...((descriptor.resourceDomains as string[] | undefined) ?? [])],
         maxResourceBytes: 128 * 1024 * 1024,
         userDataDirectory: profile,
         executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH,
@@ -106,6 +110,7 @@ export class GameSessions {
       workId,
       revision: this.catalog.host.registry.get(source)!.packagePath,
       storageId: String(descriptor.storageId),
+      initialOrigin: new URL(url).origin,
       context: guarded,
       expires: Date.now() + 90000,
       controller,
@@ -206,59 +211,58 @@ export class GameSessions {
       if (!game.controller.signal.aborted) await readGameAudio(game.context.page, true).catch(() => {});
     }
   }
-
   async exportSaves(id: string, owner: string) {
     const game = this.get(id, owner);
-    const localStorageData = await game.context.page.evaluate(() => {
-      const out: Record<string, string> = {};
-      try {
-        for (let i = 0; i < window.localStorage.length; i++) {
-          const k = window.localStorage.key(i);
-          if (k !== null) out[k] = window.localStorage.getItem(k) ?? '';
-        }
-      } catch {
-        // Sandboxed origin without localStorage
+    const expected = new URL(contentUrl(game.context.page.url())).origin;
+    const entries = await game.context.page.evaluate((origin) => {
+      if (location.origin !== origin) return null;
+      const out: Record<string, string> = Object.create(null);
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k !== null) out[k] = localStorage.getItem(k) ?? '';
       }
       return out;
-    });
-    return {
-      format: 'hentai-park-game-save',
-      version: 1,
-      source: game.source,
-      workId: game.workId,
-      storageId: game.storageId,
-      exportedAt: new Date().toISOString(),
-      localStorage: localStorageData,
-    };
+    }, expected);
+    if (!entries || Buffer.byteLength(JSON.stringify(entries)) > 8 * 1024 * 1024) throw contentError('BAD_REQUEST', 400);
+    return {format: 'hentai-park-game-save', version: 1, source: game.source, game: game.storageId,
+      workId: game.workId, storageId: game.storageId, origin: expected, exportedAt: new Date().toISOString(), localStorage: entries};
   }
 
   async importSaves(id: string, owner: string, payload: Row) {
     const game = this.get(id, owner);
-    const entries = contentObject(payload.localStorage ?? payload);
-    if (Object.keys(entries).length > 2000 || Buffer.byteLength(JSON.stringify(entries)) > 16 * 1024 * 1024) {
+    const expected = new URL(contentUrl(game.context.page.url())).origin;
+    // Legacy Web envelopes lack an origin. Restore them only on the original game site.
+    const legacy = payload.format === 'hentai-park-game-save' && payload.version === 1 &&
+      payload.game === undefined && payload.origin === undefined && payload.workId === game.workId &&
+      payload.storageId === game.storageId && expected === game.initialOrigin;
+    if (payload.source !== game.source || (!legacy && (payload.game !== game.storageId || payload.origin !== expected)) ||
+        (payload.workId !== undefined && payload.workId !== game.workId) ||
+        (payload.storageId !== undefined && payload.storageId !== game.storageId) ||
+        (payload.format !== undefined && (payload.format !== 'hentai-park-game-save' || payload.version !== 1)))
       throw contentError('BAD_REQUEST', 400);
-    }
-    const sanitized: Record<string, string> = {};
-    for (const [k, v] of Object.entries(entries)) {
-      if (typeof k !== 'string' || k.length > 512 || typeof v !== 'string' || v.length > 8 * 1024 * 1024) {
-        throw contentError('BAD_REQUEST', 400);
+    const entries = contentObject(payload.localStorage);
+    if (Object.keys(entries).length > 2000 || Buffer.byteLength(JSON.stringify(entries)) > 8 * 1024 * 1024 ||
+        Object.entries(entries).some(([key,v]) => key.length > 512 || typeof v !== 'string'))
+      throw contentError('BAD_REQUEST', 400);
+    const count = await game.context.page.evaluate(({ origin, json, merge }) => {
+      if (location.origin !== origin) return null;
+      const before: Record<string, string> = Object.create(null);
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key !== null) before[key] = localStorage.getItem(key) ?? '';
       }
-      sanitized[k] = v;
-    }
-    const count = await game.context.page.evaluate((data) => {
-      let written = 0;
-      for (const [k, v] of Object.entries(data)) {
-        window.localStorage.setItem(k, v);
-        written++;
-      }
-      return written;
-    }, sanitized);
-    if (payload.reload === true) {
-      await game.context.page.reload({ waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
-    }
+      const write = (items: Record<string,string>, clear: boolean) => {
+        if (clear) localStorage.clear();
+        for (const [key,value] of Object.entries(items)) localStorage.setItem(key,value);
+      };
+      const next = JSON.parse(json) as Record<string,string>;
+      try { write(next,!merge); } catch { write(before,true); return null; }
+      return Object.keys(next).length;
+    }, { origin: expected, json: JSON.stringify(entries), merge: legacy });
+    if (count === null) throw contentError('CONFLICT', 409);
+    if (payload.reload === true) await game.context.page.reload({waitUntil:'domcontentloaded',timeout:20000});
     return { imported: true, keys: count };
   }
-
   input(id: string, owner: string, input: Row) {
     const game = this.get(id, owner);
     const key = contentText(input.requestKey, 128);
@@ -326,13 +330,14 @@ export class GameSessions {
     const game = this.games.get(id);
     if (!game) return;
     this.games.delete(id);
-    const closing = game.context.close();
+    const profile = this.path(game.source, game.storageId);
+    const closing = game.context.close().finally(() => {
+      this.profiles.delete(profile);
+      this.closingProfiles.delete(profile);
+    });
+    this.closingProfiles.set(profile, {owner: game.owner, done: closing});
     game.controller.abort();
-    try {
-      await closing;
-    } finally {
-      this.profiles.delete(this.path(game.source, game.storageId));
-    }
+    await closing;
   }
 
   async closeOwned(id: string, owner: string) {

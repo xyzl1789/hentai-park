@@ -117,7 +117,7 @@ public static class DiscoverAndSearchViews
             };
             search.QuerySubmitted += (_, query) =>
             {
-                if (!string.IsNullOrWhiteSpace(query.QueryText)) onDomainSearch(query.QueryText.Trim(), activeDomain);
+                onDomainSearch(query.QueryText?.Trim()??"", activeDomain);
             };
             contentStack.Children.Add(search);
         }
@@ -369,8 +369,15 @@ public static class DiscoverAndSearchViews
             VerticalAlignment = VerticalAlignment.Center,
             Visibility = link is null && (rec.Manifest.Capabilities.Search || reference && rec.Manifest.Capabilities.MetadataSearch) ? Visibility.Visible : Visibility.Collapsed,
         };
-        Grid.SetColumn(searchBox, 1);
-        topGrid.Children.Add(searchBox);
+        var searchTools=new Grid{ColumnSpacing=4,Visibility=searchBox.Visibility};
+        searchTools.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
+        searchTools.ColumnDefinitions.Add(new(){Width=GridLength.Auto});searchTools.Children.Add(searchBox);
+        var recent=new Button {Content=new SymbolIcon(Symbol.Clock)};
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(recent,L.Tr("最近搜索"));
+        ToolTipService.SetToolTip(recent,L.Tr("最近搜索"));
+        recent.Click+=(_,_)=>window.NavigatePrimary(()=>new ScrollViewer {Content=new ScopedSearchHistory(window,null,"",false,sourceKey)
+            {Padding=new Thickness(24)}},true,pageGrid);
+        Grid.SetColumn(recent,1);searchTools.Children.Add(recent);Grid.SetColumn(searchTools,1);topGrid.Children.Add(searchTools);
 
         var layoutToggleBtn = ParkKit.TonalButton(
             isListLayout ? L.Tr("切换为卡片") : L.Tr("切换为单行列表"),
@@ -695,11 +702,16 @@ public static class DiscoverAndSearchViews
             var previousScope = FilterScope();
             currentKeyword = e.QueryText?.Trim() ?? string.Empty;
             searching = !string.IsNullOrWhiteSpace(currentKeyword);
+            if(searching && !settings.Incognito) _=RememberQuery(currentKeyword,settings.BeginPlaybackHistory());
             if (FilterScope() != previousScope) preset = settings.RememberedFilters(FilterScope()) ?? new JsonObject();
             RebuildFeedTabs();
             _ = LoadPageAsync(append: false);
         };
 
+        async Task RememberQuery(string term,AppSettings.PlaybackHistoryScope permission){
+            try {await AppHost.Instance.Database.KeywordsAsync(["source",sourceKey],new Park.Native.Bindings.KeywordHistoryEdit.Remember(term),permission);}
+            catch(Exception){if(pageGrid.IsLoaded&&settings.MaySavePlayback(permission))ToolTipService.SetToolTip(recent,L.Tr("保存失败，请重试"));}
+        }
         RebuildFeedTabs();
         if (initialPage != null) ShowPage(initialPage, 1);
         pageGrid.Loaded += (_, _) =>
@@ -724,17 +736,19 @@ public static class DiscoverAndSearchViews
         return pageGrid;
     }
 
-    public static FrameworkElement CreateAggregateSearchView(string initialKeyword, WorkNavigationCallbacks callbacks, MainWindow window, string? category = null, bool metadataOnly = false)
+    public static FrameworkElement CreateAggregateSearchView(string initialKeyword, WorkNavigationCallbacks callbacks, MainWindow window, string? category = null, bool metadataOnly = false,bool remember=false)
     {
         var c = ParkTheme.Current;
         var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         var stack = new StackPanel { Spacing = 18, Padding = new Thickness(24, 18, 24, 36) };
 
-        stack.Children.Add(ParkKit.SerifHeader($"{L.Tr("搜索")} · {initialKeyword}", 24));
+        stack.Children.Add(ParkKit.SerifHeader(string.IsNullOrWhiteSpace(initialKeyword)?L.Tr("最近搜索"):$"{L.Tr("搜索")} · {initialKeyword}", 24));
+        if(!metadataOnly)stack.Children.Add(new ScopedSearchHistory(window,category,initialKeyword,remember));
 
         var resultsHost = new StackPanel { Spacing = 20 };
         stack.Children.Add(resultsHost);
         scroll.Content = stack;
+        if(string.IsNullOrWhiteSpace(initialKeyword))return scroll;
 
         var searchable = AppHost.Instance.Sources.AllSources
             .Where(s => s.Enabled && s.Manifest.Capabilities.MetadataOnly == metadataOnly && !s.Manifest.Capabilities.RankingOnly

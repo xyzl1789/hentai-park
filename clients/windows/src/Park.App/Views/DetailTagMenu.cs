@@ -71,9 +71,10 @@ internal static class DetailTagMenu
         {
             var input = JsonSerializer.Serialize(new {keyword=tag.Keyword,filters=tag.Filters ?? new JsonObject()});
             var app = AppHost.Instance;
-            var normalized = await app.Sources.NormalizeSubscriptionAsync(source,"filter",input,ct);
-            var id = await app.Database.SaveSubscriptionAsync(source,"filter",normalized,tag.Name,ct);
-            Message(L.Tr("已添加更新订阅"));
+            var (id,added) = await Park.Library.DetailSubscriptions.SaveAsync(app.Database,source,"filter",input,tag.Name,app.Sources.NormalizeSubscriptionAsync,ct);
+            ct.ThrowIfCancellationRequested();
+            Message(added?L.Tr("已添加更新订阅"):L.Tr("该订阅目标已存在"));
+            if(!added)return;
             if (!await app.Subscriptions.CheckAsync(id, source, true, ct))
                 Message(L.Tr("已添加更新订阅") + " · " + L.Tr("检查失败：{code}",new Dictionary<string,object?> {["code"]="CHECK"}));
         });

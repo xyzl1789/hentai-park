@@ -12,6 +12,32 @@ pub struct LiveRecording {
     work: String,
     used: AtomicBool,
 }
+pub(super) fn allocate(store: &ProgressStore, source: &str, work: &str, title: &str,
+    default_directory: &str, request: &Request) -> Result<storage::Recording> {
+    let cfg = library_updates::settings(store)?;
+    let dir = cfg["downloadDirectory"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_directory);
+    let (id, started) = {
+        let db = store.lock().map_err(|_| SourceFailure::Storage)?;
+        db.query_row("SELECT lower(hex(randomblob(4))||'-'||hex(randomblob(2))||'-4'||substr(hex(randomblob(2)),2)||'-8'||substr(hex(randomblob(2)),2)||'-'||hex(randomblob(6))),strftime('%Y-%m-%dT%H:%M:%fZ','now')",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(|_|SourceFailure::Storage)?
+    };
+    if request.cancelled.is_cancelled() {
+        return Err(SourceFailure::Cancelled);
+    }
+    storage::Recording::create(
+        &store.root,
+        Path::new(dir),
+        &id,
+        source,
+        work,
+        title,
+        &started,
+    )
+    .map_err(|_| SourceFailure::Storage)
+}
+
 #[uniffi::export]
 impl SourceService {
     pub fn create_recording(
@@ -30,28 +56,7 @@ impl SourceService {
         {
             return Err(SourceFailure::Unsupported);
         }
-        let cfg = library_updates::settings(&store)?;
-        let dir = cfg["downloadDirectory"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&default_directory);
-        let (id, started) = {
-            let db = store.lock().map_err(|_| SourceFailure::Storage)?;
-            db.query_row("SELECT lower(hex(randomblob(4))||'-'||hex(randomblob(2))||'-4'||substr(hex(randomblob(2)),2)||'-8'||substr(hex(randomblob(2)),2)||'-'||hex(randomblob(6))),strftime('%Y-%m-%dT%H:%M:%fZ','now')",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(|_|SourceFailure::Storage)?
-        };
-        if request.cancelled.is_cancelled() {
-            return Err(SourceFailure::Cancelled);
-        }
-        let recording = storage::Recording::create(
-            &store.root,
-            Path::new(dir),
-            &id,
-            &source,
-            &work,
-            &title,
-            &started,
-        )
-        .map_err(|_| SourceFailure::Storage)?;
+        let recording = allocate(&store, &source, &work, &title, &default_directory, &request)?;
         Ok(Arc::new(LiveRecording {
             recording,
             source,
@@ -100,7 +105,7 @@ impl LiveRecording {
                     .partition(&self.source, Purpose::Media)
                     .map_err(|_| SourceFailure::Storage)?;
                 let client =
-                    HlsClient::new(service.routes.transport.clone(), session, line.clone())?;
+                    HlsClient::new_with_browser(service.routes.transport.clone(), session, line.clone(), self.source.clone(), service.routes.browser.clone())?;
                 if client.audio_url().is_some(){return Err(SourceFailure::Unsupported)}
                 service.routes.runtime.block_on(capture.follow(
                     &client,
@@ -153,7 +158,7 @@ impl ProgressStore {
             for i in volumes {
                 let name = format!("{i}.m3u8");
                 let invalid = |_| park_storage::backup::Error::Invalid;
-                let files = crate::offline::local_playlist(dir, &name).map_err(invalid)?;
+                let files = crate::offline::recording_playlist(dir, *i).map_err(invalid)?;
                 for path in files {
                     bytes += std::fs::metadata(path)?.len()
                 }
@@ -174,7 +179,7 @@ impl ProgressStore {
         let dir = storage::directory(&self.root, &id).map_err(|_| SourceFailure::Storage)?;
         let name = format!("{volume}.m3u8");
         let resources =
-            crate::offline::local_playlist(&dir, &name).map_err(|_| SourceFailure::Storage)?;
+            crate::offline::recording_playlist(&dir, volume).map_err(|_| SourceFailure::Storage)?;
         let path = crate::offline::asset(&dir, &name)
             .map_err(|_| SourceFailure::Storage)?
             .into_os_string()

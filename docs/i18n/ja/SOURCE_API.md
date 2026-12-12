@@ -12,8 +12,8 @@ HentaiPark の各サイトは独立した JavaScript プラグインです。ア
 
 ### 実行環境
 
-- プラグインはアプリ内のヘッドレス WebView で動作し、最新の JS と `DOMParser` が使えます。ネイティブ層が暗号処理、Cookie、ネイティブ HTTP を提供します。ネイティブ HTTP に CORS 制限はなく、ブラウザ通信とメディアは後述の規則に従います。
-- 各プラグインのランタイムはサイトが初めて使われたときに起動し、約 5 分使われないか、同時に 6 個を超えると解放されます。manifest は「スクリプトの SHA-256 + ランタイムのバージョン」でキャッシュされるため、アプリ起動時にプラグインは実行されません。起動直後からプラグインが動いている前提にしないでください。
+- プラグインはアプリ内の独立した JS エンジン（Android と Apple はコアに組み込まれた QuickJS、Web はサーバー側サブプロセスの QuickJS、Windows はヘッドレス WebView2）で動作し、最新の JS と `DOMParser` が使えます。ネイティブ層が暗号処理、Cookie、ネイティブ HTTP を提供します。ネイティブ HTTP に CORS 制限はなく、ブラウザ通信とメディアは後述の規則に従います。
+- ホストは必要に応じてランタイムを起動・解放します。アプリ起動時にスクリプトが実行されることや、呼び出し間でグローバル変数が保持されることを前提にしないでください。
 - 同じランタイム（[`assets/runtime/park_runtime.js`](../../../assets/runtime/park_runtime.js)）は Node でも動くので、開発中に実サイトで動作確認できます。Node ホストは開発用で、信頼できないスクリプトのサンドボックスではありません。
 
 ### 最小のプラグイン
@@ -163,6 +163,8 @@ return { browser: {
 
 `siteUserAgent`、`siteRequestHeaders`、`siteCookieImport` はクライアントの予約キーです。プラグインがこれらのサイト設定を宣言する必要はなく、`this.config` から読み取ることもできません。
 
+Android のブラウザー要求は対応するサイトのカスタムヘッダーを適用し、別オリジンへの漏出を防ぐため自動リダイレクトを拒否します。ブラウザーが禁止するヘッダーは設定エラーになります。サイト画面では最初のナビゲーションにのみヘッダーを付け、カスタムヘッダーがある場合は別ホストへのリダイレクトをブロックします。
+
 `feeds[].options`、`searchFilters`、`settings` は同じ形式です。
 
 ```js
@@ -268,7 +270,7 @@ media: { mode: 'native', scope: 'session', origin: 'https://example.com' },
 
 ### 分離とセキュリティ
 
-- 各プラグインは **独立した** JS 環境（それぞれ専用のヘッドレス WebView）で動き、互いのグローバルは見えません。ネイティブブリッジは呼び出し元の環境を識別するため、別のプラグインになりすませません。
+- 各プラグインは **独立した** JS 環境（Android・Apple・Web ではそれぞれ専用の QuickJS エンジン、Windows ではそれぞれ専用のヘッドレス WebView2）で動き、互いのグローバルは見えません。ネイティブブリッジは呼び出し元の環境を識別するため、別のプラグインになりすませません。
 - 各プラグインは **独立した Cookie 保管場所** を持ち、リクエストは自分の Cookie だけを送り、保存します。
 - Secure Cookie は HTTP では送りません。認証ページを開くときやブラウザ Cookie の取り込みは、インストール済みプラグインの `domains` で確認し、取得できるセキュリティ属性と有効期限を保持します。サイトの Cookie を消去するかアンインストールすると、対応するブラウザセッションを閉じ、そのサイトのブラウザ Cookie も消去します。ブラウザのサイト Cookie はシステムで共有されるため、同じサイトを宣言したプラグインも影響を受けます。
 - `domains` はプラグインの所属サイト（登録可能ドメイン、サブドメインを含む）を宣言します。これらのサイトの Cookie だけが内蔵ブラウザと同期され（Cloudflare 認証とウェブログインで共用）、ブラウザモードの `network.origin` もこれらに属する必要があります。省略時は `homepage`、`network.origin`、`account.cookieUrl/loginUrl` から推定します。
@@ -445,6 +447,8 @@ async textChapter(id, chapterId) {
 ### オンラインゲーム: `onlineGame`
 
 オンラインゲームのプラグインは `type: 'game', category: 'onlineGame'` を宣言し、作品に `mediaKind: 'game'` を指定します。プレイ時の `onlineGame(workId)` は `{kind: 'html', url, storageId?}` を返します。Flash は `{kind: 'flash', url, player, storageId?}` とし、SWF と同じホストの Ruffle スクリプトを指定します。URL は認証情報のない HTTPS の 443 番ポートに限定します。`storageId` はサイト内の安定した作品 ID で、省略時は workId を使い、認証情報を含めません。
+
+Web では、任意の `resourceDomains` にゲームのサブリソース用ドメインを最大 32 件指定できます。メイン文書と iframe には既存のナビゲーション権限が引き続き適用されます。
 
 
 ### ゲーム：`gameResources` / `resolveGameResource`

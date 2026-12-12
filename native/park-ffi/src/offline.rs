@@ -49,6 +49,7 @@ pub struct DownloadRowInfo {
     pub total: u64,
     pub bytes: u64,
     pub error: Option<String>,
+    pub video_quality: Option<u32>,
 }
 
 #[derive(uniffi::Record)]
@@ -367,6 +368,7 @@ impl ProgressStore {
             status, chapters: task.chapters, completed: task.completed,
             done: record["done"].as_u64().unwrap_or(0), total: record["total"].as_u64().unwrap_or(0),
             bytes: record["bytes"].as_u64().unwrap_or(0), error: record["error"].as_str().map(str::to_owned),
+            video_quality: record["videoQuality"].as_u64().and_then(|q| u32::try_from(q).ok()),
         })
     }
 

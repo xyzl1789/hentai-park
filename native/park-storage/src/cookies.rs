@@ -34,14 +34,50 @@ pub fn declared_domains(manifest: &serde_json::Value) -> Vec<String> {
     out.into_iter().collect()
 }
 
+fn allowed_host(key: &str, domains: &[String]) -> bool {
+    let host = key.trim_start_matches('.');
+    public_host(host)
+        && domains
+            .iter()
+            .any(|d| host == d || host.strip_suffix(d).is_some_and(|s| s.ends_with('.')))
+}
+
+/// Legacy jar indices can outlive an expired host file. Do not relax cookie parsing.
+pub(crate) fn repair_index(files: &mut Files) -> Result<()> {
+    if let Some(raw) = files.get("ie0_ps1/.index") {
+        let mut hosts: Vec<String> = decode(raw)?;
+        if hosts.iter().any(|h| !public_host(h)) {
+            return Err(InvalidJar);
+        }
+        hosts.retain(|h| files.contains_key(&format!("ie0_ps1/{h}")));
+        files.insert(
+            "ie0_ps1/.index".into(),
+            serde_json::to_string(&hosts).map_err(|_| InvalidJar)?,
+        );
+    }
+    parse(files, true)?;
+    Ok(())
+}
+
+/// Only apply credentials authorized by the installed source's current manifest.
+/// Validate the complete snapshot first, so malformed backups still fail atomically.
+pub(crate) fn restore_scope(mut files: Files, domains: &[String]) -> Result<Files> {
+    parse(&files, true)?;
+    files.retain(|key, _| {
+        let name = key.strip_prefix("ie0_ps1/").unwrap_or("");
+        matches!(name, ".index" | ".domains") || allowed_host(name, domains)
+    });
+    if let Some(raw) = files.get_mut("ie0_ps1/.domains") {
+        let mut rows: BTreeMap<String, serde_json::Value> = decode(raw)?;
+        rows.retain(|host, _| allowed_host(host, domains));
+        *raw = serde_json::to_string(&rows).map_err(|_| InvalidJar)?;
+    }
+    repair_index(&mut files)?;
+    validate_domains(&files, domains)?;
+    Ok(files)
+}
+
 pub fn validate_domains(files: &Files, domains: &[String]) -> Result<()> {
-    let allowed = |key: &str| {
-        let host = key.trim_start_matches('.');
-        public_host(host)
-            && domains
-                .iter()
-                .any(|d| host == d || host.strip_suffix(d).is_some_and(|s| s.ends_with('.')))
-    };
     parse(files, true)?;
     for (name, raw) in files {
         let hosts = match name.strip_prefix("ie0_ps1/").ok_or(InvalidJar)? {
@@ -51,7 +87,7 @@ pub fn validate_domains(files: &Files, domains: &[String]) -> Result<()> {
                 .collect(),
             host => vec![host.to_owned()],
         };
-        if hosts.iter().any(|h| !allowed(h)) {
+        if hosts.iter().any(|h| !allowed_host(h, domains)) {
             return Err(InvalidJar);
         }
     }

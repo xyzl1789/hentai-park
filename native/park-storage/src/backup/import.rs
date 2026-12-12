@@ -247,7 +247,9 @@ impl Import {
             let mut state = object(read_json(&root.join(&file))?)?;
             if let Some(v) = opts.get(key) {
                 let mut local = object(state.remove("settings"))?;
-                local.extend(v.as_object().ok_or(Error::Invalid)?.clone());
+                // 老版本的普通备份可能混有请求头，不能凭它覆盖本机的敏感设置。
+                local.extend(sources::scoped_options(v.as_object().ok_or(Error::Invalid)?.clone(),
+                    private.contains_key(key) || jars.contains_key(key)));
                 state.insert("settings".into(), local.into());
             }
             if let Some(v) = private.get(key) {
@@ -261,12 +263,11 @@ impl Import {
             }
             if let Some(v) = jars.get(key) {
                 let after: Files = super::desktop::cookie_files(v)?;
-                cookies::parse(&after, true).map_err(|_| Error::Invalid)?;
                 if let Some(record) = installed.get(key) {
                     let before = sources::cookies_on_disk(root, key)?;
                     if !before.is_empty() || !after.is_empty() {
                         let allowed = domains(key, record["sha256"].as_str().unwrap_or(""))?;
-                        cookies::validate_domains(&after, &allowed).map_err(|_| Error::Invalid)?;
+                        let after = cookies::restore_scope(after, &allowed).map_err(|_| Error::Invalid)?;
                         self.cookies.insert(
                             key.clone(),
                             Partition {
@@ -278,7 +279,7 @@ impl Import {
                     }
                     state.remove("restoreCookies");
                 } else {
-                    state.insert("restoreCookies".into(), v.clone());
+                    state.insert("restoreCookies".into(), serde_json::to_value(after)?);
                 }
             }
             if !installed.contains_key(key) {

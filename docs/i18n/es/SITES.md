@@ -35,8 +35,10 @@ En los ajustes del sitio puedes definir el User-Agent y las cabeceras de las sol
 | Comunidades de creadores | Pixiv · Reddit · X / Twitter · myfans.jp · pixivFANBOX · Telegram |
 | Novelas | Cool18 · Book18 · Canovel · 69story · Literotica · Lush Stories · StoriesOnline |
 | Taberna | Chub AI · Character Tavern · RisuRealm |
-| Recursos de juegos | KUN Galgame · GalgameX · 次元茶馆 |
+| Recursos de juegos | KUN Galgame · GalgameX · 次元茶馆 · Juegos Shuishi |
 | Juegos en línea | itch.io · Gamcore |
+
+Juegos Shuishi ofrece recomendaciones, actualizaciones de recursos, filtros por etiquetas y búsqueda de juegos. Los recursos abren la página de descarga original, donde el usuario completa el reto matemático y Turnstile (si está activado). La aplicación no obtiene ni guarda URL temporales de archivos.
 
 En Android, toca el creador en un vídeo de Pornhub para ver su lista completa. Reproducir todo reúne todas las páginas antes de reproducirlas en el orden del sitio. La lista y el progreso se guardan localmente y pueden retomarse desde la página del creador o la biblioteca.
 

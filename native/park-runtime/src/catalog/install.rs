@@ -43,8 +43,13 @@ impl SourceCatalog {
         if login && manifest["account"]["loginUrl"].as_str().and_then(|raw|url::Url::parse(raw).ok()).as_ref()!=Some(address) {
             return Err(Error::Config);
         }
-        let session=self.sessions.partition(key,Purpose::Source)?;
-        let window=session.site_window(domains(&manifest),login)?;
+        let state = crate::SourceState::open(&self.root, key)?;
+        let headers = crate::native_host::site_headers(&state.snapshot()["settings"])?;
+        let session = self
+            .sessions
+            .partition(key, Purpose::Source)?
+            .with_request_headers(headers);
+        let window = session.site_window(domains(&manifest), login)?;
         if !window.allowed(address){return Err(Error::Config);}
         Ok(window)
     }
@@ -61,6 +66,7 @@ impl SourceCatalog {
         }
         let state = crate::SourceState::open(&self.root, key)?;
         let headers = crate::native_host::site_headers(&state.snapshot()["settings"])?;
+        self.warm.invalidate(key);
         Ok(self
             .sessions
             .partition(key, Purpose::Source)?
@@ -75,6 +81,7 @@ impl SourceCatalog {
         let manifest = installed_manifest(&self.root, key, row["sha256"].as_str().unwrap_or(""), &self.polyfills, call.clone())?;
         call.check()?;
         self.sessions.partition(key, Purpose::Source)?.invalidate()?;
+        self.warm.invalidate(key);
         park_storage::backup::clear_site_cookies(&self.root, key, domains(&manifest), browser).map_err(|_| Error::Storage)
     }
     pub fn move_site(&self, key: &str, anchor: &str, after: bool, call: &Invocation) -> Result<(), Error> {
@@ -102,6 +109,7 @@ impl SourceCatalog {
 
     pub fn set_enabled(&self, key: &str, enabled: bool, call: &Invocation) -> Result<(), Error> {
         let _lock = self.lock(true, call)?;
+        self.warm.invalidate(key);
         park_storage::plugins::set_enabled(&self.root, key, enabled).map_err(|_| Error::Storage)
     }
     pub fn seed(
@@ -111,6 +119,7 @@ impl SourceCatalog {
         call: &Invocation,
     ) -> Result<(), Error> {
         let _lock = self.lock(true, call)?;
+        self.warm.invalidate_all();
         park_storage::plugins::seed(&self.root, index, asset).map_err(|_| Error::Storage)
     }
     pub(super) fn lock(&self, exclusive: bool, call: &Invocation) -> Result<fs::File, Error> {
@@ -277,6 +286,7 @@ impl SourceCatalog {
         self.sessions
             .partition(key, Purpose::Source)?
             .invalidate()?;
+        self.warm.invalidate(key);
         snapshot
             .commit(
                 &self.root,
@@ -321,6 +331,7 @@ impl SourceCatalog {
         self.sessions
             .partition(key, Purpose::Source)?
             .invalidate()?;
+        self.warm.invalidate(key);
         snapshot
             .commit(&self.root, None, None, None, domains(&manifest), browser)
             .map_err(|_| Error::Storage)

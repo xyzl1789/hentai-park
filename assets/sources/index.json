@@ -205,7 +205,7 @@
     {
       "key": "gelbooru",
       "name": "Gelbooru",
-      "version": "0.0.11",
+      "version": "0.0.12",
       "type": "comic",
       "category": "illustration",
       "file": "gelbooru.js",
@@ -225,7 +225,7 @@
     {
       "key": "jm",
       "name": "禁漫天堂",
-      "version": "0.0.14",
+      "version": "0.0.15",
       "type": "comic",
       "category": "doujin",
       "file": "jm.js",
@@ -315,7 +315,7 @@
     {
       "key": "missav",
       "name": "MissAV",
-      "version": "0.0.14",
+      "version": "0.0.15",
       "type": "video",
       "category": "jav",
       "file": "missav.js",
@@ -893,7 +893,7 @@
     {
       "key": "gamcore",
       "name": "Gamcore",
-      "version": "0.0.2",
+      "version": "0.0.3",
       "type": "game",
       "category": "onlineGame",
       "file": "gamcore.js",
@@ -919,6 +919,16 @@
       "file": "galgamex.js",
       "description": "游戏目录、版本资源与直链和网盘渠道",
       "minAppVersion": "0.13.6"
+    },
+    {
+      "key": "shuishi",
+      "name": "睡时游戏站",
+      "version": "0.0.2",
+      "minAppVersion": "0.13.6",
+      "type": "game",
+      "category": "game",
+      "file": "shuishi.js",
+      "description": "游戏资源推荐、更新与搜索；下载需在原站完成验证"
     },
     {
       "key": "cycg",

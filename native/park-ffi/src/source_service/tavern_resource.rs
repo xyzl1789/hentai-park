@@ -229,13 +229,7 @@ impl SourceService {
         } else if kind == "character" {
             let address = manual_read::confirmation_page(&manifest, &raw["url"])
                 .ok_or(SourceFailure::Unsupported)?;
-            let domains = manifest["domains"]
-                .as_array()
-                .ok_or(SourceFailure::Unsupported)?
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
+            let domains = SourceService::declared_domains(&manifest);
             let session = self
                 .routes
                 .sessions

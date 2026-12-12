@@ -3,6 +3,8 @@ import { EmptyState, StatusMessage } from '@hentai-park/design-system';
 import { ApiError, allPages, api } from './api.js';
 import { categoryLabels } from './browse-ui.js';
 import { CoverImage } from './cover-image.js';
+import { preferenceKey, rankingSearchChoices, rankingTarget, RankingSearchPicker, searchDestination } from './ranking-search.js';
+import { usePreferences } from './preferences.js';
 import { pluginText, t } from './i18n.js';
 
 function message(error: unknown) {
@@ -114,7 +116,11 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
   };
 
   const activeSourceManifest = allEligible.find((item) => item.source === source)?.manifest ?? {};
-  const activeBoard = declarations(source).find((item) => item.key === board);
+  const activeBoard = (Array.isArray(activeSourceManifest.rankings) ? activeSourceManifest.rankings as Array<{key:string;label:string;metric?:string;category?:string}> : []).find(item=>item.key===board);
+  const prefs = usePreferences();
+  const activeCategory = activeBoard?.category || String(activeSourceManifest.category ?? '');
+  const searchSites = rankingSearchChoices(sources.data ?? [],activeCategory,prefs.settings.homeSourceOrder);
+  const searchTarget = rankingTarget(prefs.settings[preferenceKey(activeCategory)],searchSites);
 
   const optionState = useRankingQuery(
     (signal) => (draftSource && draftBoard ? api.rankingOptions(draftSource, draftBoard, signal) : Promise.resolve(null)),
@@ -191,7 +197,9 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
                 if (firstSrc) {
                   setDraftSource(firstSrc.source);
                   const bds = (firstSrc.manifest?.rankings as Array<{ key: string; category?: string }> | undefined) ?? [];
-                  setDraftBoard((bds.find((b) => !b.category || b.category === cat) ?? bds[0])?.key ?? '');
+                  const nextBoard = (bds.find((b) => !b.category || b.category === cat) ?? bds[0])?.key ?? '';
+                  if (draftSource !== firstSrc.source || draftBoard !== nextBoard) setDraftOptions({});
+                  setDraftBoard(nextBoard);
                 }
               }}
             >
@@ -307,6 +315,7 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
       {activeBoard ? (
         <div className="section-header">
           <h2>{pluginText(activeSourceManifest, activeBoard.label)}</h2>
+          {activeCategory && <RankingSearchPicker category={activeCategory} sites={searchSites}/>}
           <span>{activeBoard.metric ?? ''}</span>
         </div>
       ) : null}
@@ -332,7 +341,9 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
             const searchHref =
               item.kind === 'seller'
                 ? undefined
-                : '/search?q=' + encodeURIComponent(item.keyword ?? item.title) + '&scope=all&view=grouped';
+                : prefs.ready && activeBoard && !sources.loading && !sources.error
+                  ? searchDestination(item.keyword ?? item.title, searchTarget, true)
+                  : undefined;
             const primaryHref = workHref ?? searchHref;
             const rankBadgeColor =
               item.rank === 1 ? '#d97706' : item.rank === 2 ? '#64748b' : item.rank === 3 ? '#b45309' : undefined;
@@ -385,7 +396,7 @@ export function RankingsPage({ search, navigate }: { search: string; navigate: (
                   {workHref && searchHref ? (
                     <div className="action-row" style={{ marginTop: 6, marginBottom: 0 }}>
                       <a className="chip" href={searchHref} onClick={(e) => jump(e, searchHref, navigate)}>
-                        {t('跨站搜索')}
+                        {searchTarget ? t('搜索') : t('跨站搜索')}
                       </a>
                     </div>
                   ) : original ? (

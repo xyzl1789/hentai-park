@@ -393,13 +393,17 @@ public sealed class LibraryStore
         int positionSeconds,
         int durationSeconds,
         bool completed,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        AppSettings.PlaybackHistoryScope? historyScope = null)
     {
-        if (AppSettings.Instance.Incognito) return;
+        var settings = AppSettings.Instance;
+        var scope = historyScope ?? settings.BeginPlaybackHistory();
+        if (!settings.MaySavePlayback(scope)) return;
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
         await EnqueueWriteAsync(async token =>
         {
+            if (!settings.MaySavePlayback(scope)) return;
             await _db.WriteTransactionAsync((conn, tx) => UpsertWorkSnapshotAsync(conn,tx,item,token),token).ConfigureAwait(false);
             await _db.Progress.SavePositionAsync(new MediaPosition(new ChapterKey(item.Source,item.Id,chapterId),chapterTitle,Math.Max(0,positionSeconds),durationSeconds>0 ? durationSeconds : null,now),token).ConfigureAwait(false);
         }, ct).ConfigureAwait(false);

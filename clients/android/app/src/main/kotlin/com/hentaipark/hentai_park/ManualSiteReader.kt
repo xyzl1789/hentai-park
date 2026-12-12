@@ -50,6 +50,14 @@ internal class ManualSiteReader {
 
 internal class ManualReadDismissed(val reviewed: Boolean) : Exception()
 
+internal fun isCloudflareChallengeResource(raw: String): Boolean = runCatching {
+    val uri = URI(raw)
+    uri.scheme.equals("https", true) &&
+        uri.host.equals("challenges.cloudflare.com", true) &&
+        uri.rawUserInfo == null &&
+        uri.port in listOf(-1, 443)
+}.getOrDefault(false)
+
 @Composable
 internal fun rememberSiteReader(prefs: ReaderPreferences): ManualSiteReader {
     val reader = remember { ManualSiteReader() }
@@ -76,13 +84,14 @@ internal fun rememberSiteReader(prefs: ReaderPreferences): ManualSiteReader {
 
 @Composable
 internal fun ManualSitePage(address: String, prefs: ReaderPreferences, action: String, cancel: () -> Unit,
-                            finish: () -> Unit, confirmation: ManualRead? = null) {
+                            finish: () -> Unit, confirmation: ManualRead? = null,
+                            playback: PlaybackConfirmation? = null) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val host = remember(address) { URI(address).host }
     val supported = remember {
         WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) &&
-            (confirmation == null || WebViewFeature.isFeatureSupported(WebViewFeature.GET_COOKIE_INFO))
+            ((confirmation == null && playback == null) || WebViewFeature.isFeatureSupported(WebViewFeature.GET_COOKIE_INFO))
     }
     var failure by remember { mutableStateOf(false) }
     var loaded by remember { mutableStateOf(false) }
@@ -96,16 +105,23 @@ internal fun ManualSitePage(address: String, prefs: ReaderPreferences, action: S
             uri.rawUserInfo == null && uri.port in listOf(-1, 443)
     } catch (_: Exception) { false }
 
-    LaunchedEffect(web, confirmation) {
+    LaunchedEffect(web, confirmation, playback, prefs.proxy) {
         val view = web ?: return@LaunchedEffect
-        if (confirmation == null) {
+        if (!withContext(Dispatchers.IO) { WebViewProxy.apply(prefs.proxy) }) {
+            failure = true
+            return@LaunchedEffect
+        }
+        if (confirmation == null && playback == null) {
             view.loadUrl(address)
             return@LaunchedEffect
         }
         var window: SiteDocumentSession? = null
         try {
-            sourceCall(context, prefs.proxy) { _, request -> window = confirmation.session(request) }
-            val grant = checkNotNull(window)
+            if (confirmation != null) {
+                sourceCall(context, prefs.proxy) { _, request -> window = confirmation.session(request) }
+            }
+            val grant = checkNotNull(playback?.session ?: window)
+            grant.userAgent()?.let { view.settings.userAgentString = it }
             val cookies = WebViewCompat.getProfile(view).cookieManager
             val rows = withContext(Dispatchers.IO) { grant.forWebview() }
             for ((url, header) in rows) {
@@ -116,7 +132,7 @@ internal fun ManualSitePage(address: String, prefs: ReaderPreferences, action: S
             }
             if (!grant.active()) { failure = true; return@LaunchedEffect }
             session = grant
-            view.loadUrl(address)
+            view.loadUrl(address, grant.requestHeaders())
             awaitCancellation()
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { failure = true }
@@ -124,17 +140,18 @@ internal fun ManualSitePage(address: String, prefs: ReaderPreferences, action: S
     }
 
     fun confirm() {
-        if (confirmation == null) { finish(); return }
+        if (confirmation == null && playback == null) { finish(); return }
         val view = web ?: return
         val grant = session ?: return
         val sameSite = view.url?.takeIf(::allowed) ?: return
-        if (!loaded || failure || committing || !confirmation.canReadAgain()) return
+        if (!loaded || failure || committing || confirmation?.canReadAgain() == false || !grant.active()) return
         committing = true
         scope.launch {
             try {
                 val cookieInfo = view.siteSessionCookies(sameSite)
+                val userAgent = view.settings.userAgentString
                 if (loaded && view.url == sameSite) {
-                    withContext(Dispatchers.IO) { grant.finishLogin(sameSite, cookieInfo) }
+                    withContext(Dispatchers.IO) { grant.finishVerification(sameSite, cookieInfo, userAgent) }
                     finish()
                 }
             } catch (e: CancellationException) { throw e }
@@ -169,12 +186,15 @@ internal fun ManualSitePage(address: String, prefs: ReaderPreferences, action: S
                                 // 主文档错误可能先于首次 onPageStarted 到达。只在新的主文档请求发出时清除该地址的结果。
                                 private val failedDocuments = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
                                 private fun document(url: String) = url.substringBefore('#')
-                                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
-                                    !allowed(request.url.toString())
+                                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                                    val url = request.url.toString()
+                                    return !(allowed(url) || (!request.isForMainFrame && isCloudflareChallengeResource(url)))
+                                }
                                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                                     val url = request.url.toString()
                                     if (request.isForMainFrame) failedDocuments.remove(document(url))
-                                    return if (allowed(url)) null
+                                    val allowResource = allowed(url) || (!request.isForMainFrame && isCloudflareChallengeResource(url))
+                                    return if (allowResource) null
                                     else WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(byteArrayOf()))
                                 }
                                 override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {

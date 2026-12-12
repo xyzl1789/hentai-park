@@ -3,29 +3,6 @@ use crate::PageImage;
 use park_media::{ImagePool, RemoteImages};
 use serde_json::{json, Value};
 
-// 只把固定分类传到调用端；插件异常文本、地址及响应体不进入诊断。
-fn browse_error(error: park_runtime::Error) -> SourceFailure {
-    match error {
-        park_runtime::Error::Timeout => SourceFailure::Timeout,
-        park_runtime::Error::Network => SourceFailure::Network,
-        park_runtime::Error::Script => SourceFailure::Parse,
-        park_runtime::Error::Config => SourceFailure::Configuration,
-        other => other.into(),
-    }
-}
-
-fn browse_content(response: Value) -> Result<Value> {
-    if response["ok"] == false {
-        match response["error"]["code"].as_str() {
-            Some("TIMEOUT") => return Err(SourceFailure::Timeout),
-            Some("NETWORK") => return Err(SourceFailure::Network),
-            Some("PARSE") => return Err(SourceFailure::Parse),
-            _ => {}
-        }
-    }
-    downloads::checked(response)
-}
-
 #[derive(uniffi::Enum)]
 pub enum SitePreference {
     Like { enabled: bool },
@@ -224,6 +201,7 @@ impl SourceService {
                     "nativeVideo":manifest["capabilities"]["videos"],
                     "metadataSearch":manifest["capabilities"]["metadataSearch"],
                     "metadataDetail":manifest["capabilities"]["metadataDetail"],
+                    "metadataMagnets":manifest["capabilities"]["metadataMagnets"],
                     "searchSuggestions":manifest["capabilities"]["searchSuggestions"],
                     "rankings":manifest["capabilities"]["rankings"],
                     "rankingOnly":manifest["rankingOnly"],
@@ -241,7 +219,7 @@ impl SourceService {
     pub fn source_manifest(&self, source: String, request: Arc<Request>) -> Result<String> {
         Ok(self
             .catalog
-            .manifest(&source, plugins::budget(&request)).map_err(browse_error)?
+            .manifest(&source, plugins::budget(&request))?
             .to_string())
     }
     pub fn browse(
@@ -262,7 +240,7 @@ impl SourceService {
         }
         let trace = Arc::new(park_net::ReadScope::observe());
         let (manifest, response, digest) = self.catalog.invoke_identified(&source, method, &args,
-            plugins::budget(&request).with_read_scope(trace.clone()), None).map_err(browse_error)?;
+            plugins::budget(&request).with_read_scope(trace.clone()), None)?;
         if response["ok"] == false && matches!(response["error"]["code"].as_str(),
             Some("CONFIRM_REQUIRED" | "VERIFICATION_REQUIRED" | "CLOUDFLARE")) {
             if let Some(page) = manual_read::confirmation_page(&manifest, &response["error"]["url"]) {
@@ -273,7 +251,7 @@ impl SourceService {
                 })) });
             }
         }
-        Ok(BrowseResult { content: Some(browse_content(response)?.to_string()), confirmation: None })
+        Ok(BrowseResult { content: Some(downloads::checked(response)?.to_string()), confirmation: None })
     }
     pub fn source_images(
         &self,
@@ -282,22 +260,7 @@ impl SourceService {
         request: Arc<Request>,
     ) -> Result<Arc<SourceImages>> {
         let manifest = self.catalog.manifest(&source, plugins::budget(&request))?;
-        let domains = manifest["domains"]
-            .as_array()
-            .ok_or(SourceFailure::Unsupported)?
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
-        let loader = RemoteImages::new(
-            store.images.clone(),
-            self.routes.transport.clone(),
-            &self.routes.sessions,
-            &source,
-            domains,
-            self.routes.cache.clone(),
-            &manifest["imageDecrypt"],
-        )?;
+        let loader = self.remote_images(&source, &store, &manifest)?;
         Ok(Arc::new(SourceImages {
             loader,
             pool: store.images.clone(),

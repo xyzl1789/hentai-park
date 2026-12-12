@@ -48,13 +48,8 @@ internal static class DetailThumbnails
                 var button = new Button { Content = content };
                 AutomationProperties.SetName(button, L.Tr("页面预览") + " " + label);
                 button.Click += (_, _) => open(index);
-                image.Loaded += async (_, _) =>
-                {
-                    if (image.Source is not null) return;
-                    if (entry.Width <= 0 || entry.Height <= 0)
-                        await WorkCardBuilder.LoadCoverIntoImageAsync(site, entry.Url, image);
-                    else await LoadSpriteAsync(entry, site, image);
-                };
+                BitmapBounds? crop=entry.Width>0&&entry.Height>0?new BitmapBounds{X=(uint)entry.X,Y=(uint)entry.Y,Width=(uint)entry.Width,Height=(uint)entry.Height}:null;
+                PrivatePreview.Bind(image,(_,ct)=>AppHost.Instance.Images.FetchImageBytesAsync(site,entry.Url,ct:ct),detail.Item.CoverBlurred,crop:crop);
                 grid.Items.Add(button);
             }
             more.Visibility = next < previews.Count || remote ? Visibility.Visible : Visibility.Collapsed;
@@ -132,31 +127,5 @@ internal static class DetailThumbnails
         };
         Append();
         return section;
-    }
-
-    private static async Task LoadSpriteAsync(PageThumbnail entry, SourceManifest? site, Image target)
-    {
-        try
-        {
-            var bytes = await AppHost.Instance.Images.FetchImageBytesAsync(site, entry.Url);
-            using var stream = new InMemoryRandomAccessStream();
-            await stream.WriteAsync(bytes.AsBuffer());
-            stream.Seek(0);
-            var decoder = await BitmapDecoder.CreateAsync(stream);
-            if ((long)entry.X + entry.Width > decoder.PixelWidth || (long)entry.Y + entry.Height > decoder.PixelHeight) return;
-            var transform = new BitmapTransform
-            {
-                Bounds = new BitmapBounds { X = (uint)entry.X, Y = (uint)entry.Y, Width = (uint)entry.Width, Height = (uint)entry.Height }
-            };
-            using var cropped = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,
-                transform, ExifOrientationMode.IgnoreExifOrientation, ColorManagementMode.DoNotColorManage);
-            var bitmap = new SoftwareBitmapSource();
-            await bitmap.SetBitmapAsync(cropped);
-            target.Source = bitmap;
-        }
-        catch (Exception)
-        {
-            // 预览图片失效时，可见页码和键盘按钮仍可打开对应正文。
-        }
     }
 }

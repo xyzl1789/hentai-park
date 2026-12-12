@@ -51,6 +51,8 @@ internal fun OfflineLibrary(store: ProgressStore, prefs: ReaderPreferences, rest
     val shelves = remember(store,prefs,sourceRevision) { HomeShelves() }
     var confirmHomeTranslation by rememberSaveable { mutableStateOf(false) }
     if (confirmHomeTranslation) PageTranslationSheet(prefs, shelves.translation, { confirmHomeTranslation=false }) { shelves.translation=it }
+    var homeScopeSheet by rememberSaveable { mutableStateOf(false) }
+    if (homeScopeSheet) HomeScopeSheet(prefs, homeDomain, { homeDomain = it }) { homeScopeSheet = false }
     val domainStates = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
     var history by rememberSaveable { mutableStateOf(false) }
     var aggregate by rememberSaveable { mutableStateOf(false) }
@@ -510,13 +512,19 @@ internal fun OfflineLibrary(store: ProgressStore, prefs: ReaderPreferences, rest
                         subscriptions={ subscriptionEvents=true; subscriptions=true }) { shelfUpdates=false }
                     return@RootNavigation
                 }
-                val discoverTools = listOf<Pair<String,() -> Unit>>(
-                    "排行" to { specialty="排行榜"; discover=true }, "搜图" to { specialty="图片反搜"; discover=true })
-                val moreTools = listOf<Pair<String, () -> Unit>>(
-                    "内容翻译" to { confirmHomeTranslation=true },
-                    (if (shelves.showBlocked) "隐藏已屏蔽内容" else "显示已屏蔽内容") to { shelves.showBlocked = !shelves.showBlocked },
-                    "酒馆" to { tavern = true })
-                val openSearch = { aggregate=true; discover=true }
+                val openRankings = { specialty = "排行榜"; discover = true }
+                val openReverseSearch = { specialty = "图片反搜"; discover = true }
+                val openAllSites = { specialty = ""; aggregate = false; onlineSource = null; onlineId = null; discover = true }
+                val openSearch = { aggregate = true; discover = true }
+                val toggleBlocked = {
+                    val next = !shelves.showBlocked
+                    shelves.showBlocked = next
+                    android.widget.Toast.makeText(
+                        context,
+                        prefs.tr(if (next) "已显示屏蔽内容" else "已隐藏屏蔽内容"),
+                        android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                }
                 fun returnHome() { homeDomain="" }
                 val recentPositions by produceState<Result<Map<Pair<String,String>,HistoryPosition>>?>(null,tab,retry,prefs.dataSaver,tabRows) {
                     if (tab == 0 && !prefs.dataSaver || tab == 1 && phoneLibrary && isGrid) value = try { Result.success(withContext(Dispatchers.IO) {
@@ -545,16 +553,19 @@ internal fun OfflineLibrary(store: ProgressStore, prefs: ReaderPreferences, rest
                     }.take(20)
                     if (rows.isEmpty()) return
                     item {
-                      val phone = configuration.smallestScreenWidthDp < 600
-                      Row(Modifier.fillMaxWidth().padding(start=16.dp,end=16.dp,top=if(phone && configuration.fontScale>1f) 19.dp else if(phone) 16.dp else 0.dp,
-                          bottom=if(phone) 8.dp else 0.dp),verticalAlignment=Alignment.CenterVertically) {
-                        Text(prefs.tr("继续看"),Modifier.weight(1f),
-                            style=if(phone) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.titleLarge,
-                            fontWeight=if(phone) FontWeight.SemiBold else null,fontFamily=FontFamily.Serif)
-                        TextButton(onClick={domainStates.removeState("full-history");history=true},
-                            modifier=if(phone) Modifier.widthIn(min=48.dp) else Modifier,
-                            contentPadding=if(phone) PaddingValues(0.dp) else ButtonDefaults.TextButtonContentPadding) { Text(prefs.tr("全部")) }
-                    } }
+                        ParkSectionHeader(
+                            title = prefs.tr("继续看"),
+                            modifier = Modifier.padding(top = ParkGap.s, bottom = ParkGap.xs),
+                        ) {
+                            TextButton(
+                                onClick = { domainStates.removeState("full-history"); history = true },
+                                modifier = Modifier.widthIn(min = 48.dp).heightIn(min = 48.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp),
+                            ) {
+                                Text(prefs.tr("全部"), style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+                    }
                     item { RecentHistoryCards(store,prefs,rows,positions,siteByKey,shelves.translation.enabled(prefs),
                         changed={retry++},openExisting={site,id->
                             val match=catalog.firstOrNull { it.source==site && it.workId==id }
@@ -569,23 +580,71 @@ internal fun OfflineLibrary(store: ProgressStore, prefs: ReaderPreferences, rest
                     domainStates.SaveableStateProvider(homeDomain) {
                         Column(Modifier.fillMaxSize()) {
                             if (phoneHome) {
-                                HomeTitle(prefs, ::returnHome, discoverTools, moreTools)
-                                DomainScopes(prefs,homeDomain) { homeDomain=it }
-                                DomainLinks(prefs,homeDomain, { subscriptions=true }) { homeDomain=it }
+                                HomeBar(
+                                    prefs = prefs,
+                                    onHome = ::returnHome,
+                                    onRankings = openRankings,
+                                    onReverseSearch = openReverseSearch,
+                                    onSearch = openSearch,
+                                    onOpenScope = { homeScopeSheet = true },
+                                    onAllSites = openAllSites,
+                                    onTranslate = { confirmHomeTranslation = true },
+                                    showBlocked = shelves.showBlocked,
+                                    onToggleBlocked = toggleBlocked,
+                                    onTavern = { tavern = true },
+                                )
+                                DomainLinks(
+                                    prefs = prefs,
+                                    current = homeDomain,
+                                    subscriptions = { subscriptions = true },
+                                    allSites = openAllSites,
+                                    openScope = { homeScopeSheet = true },
+                                ) { homeDomain = it }
+                                ActiveScopeBar(
+                                    prefs = prefs,
+                                    current = homeDomain,
+                                    openSheet = { homeScopeSheet = true },
+                                ) { homeDomain = it }
                             }
                             PullToRefreshBox(isRefreshing=refreshing,onRefresh={ refresh() }) {
-                                LazyColumn(state = homeLists.getValue(homeDomain)) {
+                                LazyColumn(
+                                    state = homeLists.getValue(homeDomain),
+                                    contentPadding = PaddingValues(bottom = 16.dp),
+                                ) {
                                     if (!phoneHome) {
-                                        item { HomeTitle(prefs, ::returnHome, discoverTools, moreTools) }
-                                        item { DomainScopes(prefs,homeDomain) { homeDomain=it } }
-                                    }
-                                    item { HomeSearch(prefs, homeDomain, openSearch) }
-                                    if (shelves.catalog.orEmpty().any { it.hasMetadataFor(homeDomain) }) item {
-                                        ListItem(headlineContent={Text(prefs.tr("搜索作品资料"))},
-                                            modifier=Modifier.clickable { specialty="搜索作品资料"; discover=true })
+                                        item {
+                                            HomeBar(
+                                                prefs = prefs,
+                                                onHome = ::returnHome,
+                                                onRankings = openRankings,
+                                                onReverseSearch = openReverseSearch,
+                                                onSearch = openSearch,
+                                                onOpenScope = { homeScopeSheet = true },
+                                                onAllSites = openAllSites,
+                                                onTranslate = { confirmHomeTranslation = true },
+                                                showBlocked = shelves.showBlocked,
+                                                onToggleBlocked = toggleBlocked,
+                                                onTavern = { tavern = true },
+                                            )
+                                        }
+                                        item {
+                                            DomainLinks(
+                                                prefs = prefs,
+                                                current = homeDomain,
+                                                subscriptions = { subscriptions = true },
+                                                allSites = openAllSites,
+                                                openScope = { homeScopeSheet = true },
+                                            ) { homeDomain = it }
+                                        }
+                                        item {
+                                            ActiveScopeBar(
+                                                prefs = prefs,
+                                                current = homeDomain,
+                                                openSheet = { homeScopeSheet = true },
+                                            ) { homeDomain = it }
+                                        }
                                     }
                                     recentHistory()
-                                    if (!phoneHome) item { DomainLinks(prefs,homeDomain, { subscriptions=true }) { homeDomain=it } }
                                     homeShelves(shelves,store,prefs,homeDomain,chapterId==null,{homeDomain=it},::openShelf,::openAlbum) { discover=true }
                                 }
                             }
@@ -595,9 +654,23 @@ internal fun OfflineLibrary(store: ProgressStore, prefs: ReaderPreferences, rest
                 }
                 val palette=MaterialTheme.colorScheme
                 val cardColor=if(palette.surface.luminance()<palette.onSurface.luminance()) palette.surfaceContainer else palette.surfaceContainerLowest
-                val content: @Composable ()->Unit = { LazyColumn(state = lists[tab], modifier = Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, contentPadding = PaddingValues(top=if(configuration.smallestScreenWidthDp >= 600) 8.dp else if(tab==0 && !phoneHome) 4.dp else 0.dp,bottom=8.dp)) {
+                val content: @Composable ()->Unit = { LazyColumn(state = lists[tab], modifier = Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, contentPadding = PaddingValues(top=if(configuration.smallestScreenWidthDp >= 600) 8.dp else 0.dp,bottom=12.dp)) {
                     if (!phoneHome) item {
-                        if (tab == 0) HomeTitle(prefs, ::returnHome, discoverTools, moreTools)
+                        if (tab == 0) {
+                            HomeBar(
+                                prefs = prefs,
+                                onHome = ::returnHome,
+                                onRankings = openRankings,
+                                onReverseSearch = openReverseSearch,
+                                onSearch = openSearch,
+                                onOpenScope = { homeScopeSheet = true },
+                                onAllSites = openAllSites,
+                                onTranslate = { confirmHomeTranslation = true },
+                                showBlocked = shelves.showBlocked,
+                                onToggleBlocked = toggleBlocked,
+                                onTavern = { tavern = true },
+                            )
+                        }
                         else if (tab == 1 || tab == 2 && selectionMode) Unit
                         else if (tab == 2) {
                             LibraryHeader(rootLabels[tab], prefs, filters, isGrid, !bulkWorking, {
@@ -614,12 +687,36 @@ internal fun OfflineLibrary(store: ProgressStore, prefs: ReaderPreferences, rest
                             Text(prefs.tr(rootLabels[tab]), Modifier.weight(1f).then(if(configuration.smallestScreenWidthDp >= 600) Modifier.padding(vertical=12.dp) else Modifier),
                                 style = MaterialTheme.typography.headlineSmall, fontFamily = FontFamily.Serif,
                                 letterSpacing = if(configuration.smallestScreenWidthDp<600 && configuration.fontScale>1f) (-.25).sp else 0.sp)
+                            if (tab == 3) {
+                                Text(
+                                    text = "HentaiPark",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontFamily = FontFamily.Serif,
+                                )
+                            }
                         }
                     }
                     when (tab) {
                         0 -> {
-                            if (!phoneHome) item { DomainScopes(prefs, "") { homeDomain = it } }
-                            item { HomeSearch(prefs, "", openSearch) }
+                            if (!phoneHome) {
+                                item {
+                                    DomainLinks(
+                                        prefs = prefs,
+                                        current = "",
+                                        subscriptions = { subscriptions = true },
+                                        allSites = openAllSites,
+                                        openScope = { homeScopeSheet = true },
+                                    ) { homeDomain = it }
+                                }
+                                item {
+                                    ActiveScopeBar(
+                                        prefs = prefs,
+                                        current = "",
+                                        openSheet = { homeScopeSheet = true },
+                                    ) { homeDomain = it }
+                                }
+                            }
                             recentHistory()
                         }
                         2 -> if (tabRows.isNotEmpty() || gameTasks.isNotEmpty()) item {
@@ -856,8 +953,6 @@ internal fun OfflineLibrary(store: ProgressStore, prefs: ReaderPreferences, rest
                         }
                     }
                     if (tab == 0) {
-                        item { HomeSitesEntry(prefs) { discover = true } }
-                        item { DomainLinks(prefs, "", { subscriptions = true }) { homeDomain = it } }
                         homeShelves(shelves,store,prefs,"",chapterId==null,{homeDomain=it},::openShelf,::openAlbum) { discover=true }
                     }
                 } }
@@ -910,9 +1005,32 @@ internal fun OfflineLibrary(store: ProgressStore, prefs: ReaderPreferences, rest
                         }
                         content()
                     }
-                } else if (phoneHome) Column(Modifier.fillMaxSize().padding(top=4.dp)) {
-                    HomeTitle(prefs, ::returnHome, discoverTools, moreTools)
-                    DomainScopes(prefs,"") { homeDomain=it }
+                } else if (phoneHome) Column(Modifier.fillMaxSize()) {
+                    HomeBar(
+                        prefs = prefs,
+                        onHome = ::returnHome,
+                        onRankings = openRankings,
+                        onReverseSearch = openReverseSearch,
+                        onSearch = openSearch,
+                        onOpenScope = { homeScopeSheet = true },
+                        onAllSites = openAllSites,
+                        onTranslate = { confirmHomeTranslation = true },
+                        showBlocked = shelves.showBlocked,
+                        onToggleBlocked = toggleBlocked,
+                        onTavern = { tavern = true },
+                    )
+                    DomainLinks(
+                        prefs = prefs,
+                        current = "",
+                        subscriptions = { subscriptions = true },
+                        allSites = openAllSites,
+                        openScope = { homeScopeSheet = true },
+                    ) { homeDomain = it }
+                    ActiveScopeBar(
+                        prefs = prefs,
+                        current = "",
+                        openSheet = { homeScopeSheet = true },
+                    ) { homeDomain = it }
                     PullToRefreshBox(isRefreshing=refreshing,onRefresh={ refresh() },modifier=Modifier.weight(1f)) { content() }
                 } else if(tab==0) PullToRefreshBox(isRefreshing=refreshing,onRefresh={ refresh() },modifier=Modifier.fillMaxSize()) { content() }
                 else content()
@@ -1020,81 +1138,6 @@ private fun LazyListScope.libraryRows(
                 onClick={if(selectionMode)toggleSelection(row) else if(downloadOpen!=null)downloadOpen(row,true) else open(row)}))
     }
 }
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun HomeTitle(prefs: ReaderPreferences, home: () -> Unit, tools: List<Pair<String, () -> Unit>>,
-                      more: List<Pair<String, () -> Unit>>) {
-    var expanded by remember { mutableStateOf(false) }
-    val phone = LocalConfiguration.current.smallestScreenWidthDp < 600
-    val density = LocalDensity.current
-    val toolStyle = MaterialTheme.typography.labelMedium
-    val largePrint=phone && density.fontScale>1f
-    val headingStyle=if(largePrint) MaterialTheme.typography.headlineSmall.copy(fontSize=22.5.sp,letterSpacing=0.sp)
-        else MaterialTheme.typography.headlineSmall
-    val compactLabel = with(density) { toolStyle.fontSize.toDp().coerceAtMost((toolStyle.fontSize.value * 1.30f).dp).toSp() }
-    FlowRow(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp,
-        bottom=if(phone && density.fontScale<=1f) 4.dp else 0.dp),
-        horizontalArrangement = if(phone) Arrangement.End else Arrangement.SpaceBetween) {
-        Text("HentaiPark", Modifier.then(if(phone) Modifier.widthIn(min=130.dp).weight(1f) else Modifier).align(Alignment.CenterVertically)
-            .clickable(role=androidx.compose.ui.semantics.Role.Button,onClickLabel=prefs.tr("返回主页"),onClick=home)
-            .heightIn(min=48.dp).padding(vertical=if(largePrint) 7.dp else 8.dp),
-            style=headingStyle,fontFamily=FontFamily.Serif,fontWeight=FontWeight.SemiBold)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            tools.forEach { (label, action) ->
-                TextButton(onClick=action,contentPadding=PaddingValues(horizontal=if(largePrint) 3.5.dp else 4.dp),
-                    colors=ButtonDefaults.textButtonColors(contentColor=MaterialTheme.colorScheme.onSurfaceVariant)) {
-                    Icon(painterResource(if(label=="排行") R.drawable.ranking_action else R.drawable.image_search_action),null,Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(prefs.tr(label),style=if(phone) toolStyle.copy(fontSize=compactLabel) else toolStyle)
-                }
-            }
-            Box {
-                IconButton(onClick={expanded=true}) { Icon(painterResource(R.drawable.more_action),prefs.tr("更多")) }
-                DropdownMenu(expanded, { expanded = false }) {
-                    more.forEach { (label, action) ->
-                        DropdownMenuItem(text = { Text(prefs.tr(label)) }, onClick = { expanded = false; action() })
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun HomeSearch(prefs: ReaderPreferences, domain: String, open: () -> Unit) {
-    val phone = LocalConfiguration.current.smallestScreenWidthDp < 600
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-        OutlinedButton(onClick=open,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp),shape=MaterialTheme.shapes.medium,
-            contentPadding=PaddingValues(horizontal=12.dp,vertical=if(phone) 12.dp else 8.dp),
-            colors=ButtonDefaults.outlinedButtonColors(contentColor=MaterialTheme.colorScheme.onSurfaceVariant)) {
-            Icon(painterResource(R.drawable.search_action),null,Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text(if (domain.isEmpty()) prefs.tr("搜索作品、标签，或粘贴链接 / 车号")
-                else prefs.tr("在{category}中搜索", mapOf("category" to prefs.tr(domainNames.getValue(domain)))),
-                modifier=Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis,style=if(phone) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.bodyMedium)
-        }
-        if(phone) Spacer(Modifier.height(4.dp))
-        Text(prefs.tr("聚合搜索：{dimension}、{media}", mapOf(
-            "dimension" to prefs.tr(if (prefs.homeDimension == "all") "全部内容" else dimensionLabels.getValue(prefs.homeDimension)),
-            "media" to prefs.tr(if (prefs.homeMedia == "all") "全部类型" else mediaLabels.getValue(prefs.homeMedia)))),
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-}
-
-@Composable
-private fun HomeSitesEntry(prefs: ReaderPreferences, open: () -> Unit) {
-    val phone = LocalConfiguration.current.smallestScreenWidthDp < 600
-    Row(Modifier.fillMaxWidth().padding(start=16.dp,end=16.dp,top=if(phone) 24.dp else 0.dp,bottom=if(phone) 8.dp else 0.dp)
-        .clickable(role = Role.Button, onClick = open).heightIn(min = if(phone) 52.dp else 48.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(prefs.tr("全部站点"), Modifier.weight(1f), style = if(phone) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.titleLarge, fontFamily = FontFamily.Serif)
-        Text(prefs.tr("查看全部"), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-        if(phone) Box(Modifier.padding(start=4.dp).size(40.dp),contentAlignment=Alignment.Center) {
-            Icon(painterResource(R.drawable.settings_next),null,Modifier.size(18.dp),tint=MaterialTheme.colorScheme.primary)
-        }
-    }
-}
-
 
 @Composable
 internal fun LibraryEmptyState(prefs: ReaderPreferences, icon: Int, title: String, hint: String,

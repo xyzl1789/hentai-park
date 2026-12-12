@@ -43,6 +43,10 @@ def source_resources(destination):
         target = destination / 'tag_translations' / pack.parent.name / pack.name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(pack, target)
+    terms = destination / 'worldbook_terms'
+    terms.mkdir()
+    for locale in ('ar','en','es','ja','ko','ru','zh-Hans','zh-Hant'):
+        shutil.copyfile(ROOT / 'assets/worldbook_terms' / (locale + '.json'), terms / (locale + '.json'))
     run('node', 'clients/web/scripts/build-polyfills.mjs', destination / 'park_polyfills.js')
 
 

@@ -1,5 +1,5 @@
 use super::*;
-use park_media::{RemoteImages, ResolvedImage, Route};
+use park_media::{ResolvedImage, Route};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
@@ -374,6 +374,7 @@ impl ChapterJob<'_> {
                     .unwrap_or("_");
                 let req = Arc::new(Request {
                     cancelled: self.request.cancelled.child_token(),
+                    ..Request::default()
                 });
                 let lines = self.service.video_lines(
                     self.source.to_owned(),
@@ -395,22 +396,7 @@ impl ChapterJob<'_> {
         };
         if kind == "image" {
             let name = format!("{stem}.img");
-            let domains = manifest["domains"]
-                .as_array()
-                .ok_or(SourceFailure::Unsupported)?
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
-            let remote = RemoteImages::new(
-                self.store.images.clone(),
-                self.service.routes.transport.clone(),
-                &self.service.routes.sessions,
-                self.source,
-                domains,
-                self.service.routes.cache.clone(),
-                &manifest["imageDecrypt"],
-            )?;
+            let remote = self.service.remote_images(self.source, self.store, manifest)?;
             let defaults = manifest["imageHeaders"].clone();
             let host = Url::parse(field(&asset, "url")?)
                 .map_err(|_| SourceFailure::Unsupported)?

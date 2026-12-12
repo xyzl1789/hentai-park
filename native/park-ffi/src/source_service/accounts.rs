@@ -25,6 +25,9 @@ pub struct SiteCookie {
 }
 #[uniffi::export]
 impl SiteDocumentSession {
+    pub fn request_headers(&self) -> Result<HashMap<String, String>> {
+        self.0.request_headers().map_err(|_| SourceFailure::Unavailable)
+    }
     pub fn user_agent(&self) -> Option<String> {
         self.0.user_agent()
     }

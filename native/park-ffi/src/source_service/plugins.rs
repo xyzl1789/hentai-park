@@ -19,6 +19,12 @@ fn api() -> u64 {
 pub(super) fn base() -> &'static str {
     CONTRACT["officialRepositories"]["base"].as_str().unwrap()
 }
+/// 账号改名前已发布的官方索引仍带旧地址；识别时兼容旧前缀，下载一律改用当前地址。
+pub(super) fn official_rest(raw: &str) -> Option<&str> {
+    raw.strip_prefix(base())
+        .or_else(|| raw.strip_prefix(CONTRACT["officialRepositories"]["legacyBase"].as_str()?))
+        .and_then(|s| s.strip_prefix('/'))
+}
 fn value<'a>(row: &'a Value, field: &str) -> Result<&'a str> {
     row[field].as_str().ok_or(SourceFailure::Unsupported)
 }
@@ -77,7 +83,7 @@ fn valid_entry(row: &Value, channel: &str) -> bool {
     let Some(raw) = row["url"].as_str() else {
         return false;
     };
-    let Some(rest) = raw.strip_prefix(base()).and_then(|s| s.strip_prefix('/')) else {
+    let Some(rest) = official_rest(raw) else {
         return false;
     };
     let Some((commit, path)) = rest.split_once('/') else {
@@ -313,7 +319,11 @@ impl SourceService {
                     incomplete = true;
                     continue;
                 }
-                entries.insert(key.to_owned(), row.clone());
+                let mut row = row.clone();
+                if let Some(rest) = row["url"].as_str().and_then(official_rest) {
+                    row["url"] = json!(format!("{}/{rest}", base()));
+                }
+                entries.insert(key.to_owned(), row);
             }
         }
         let list = self.catalog.management(&budget(&request))?;

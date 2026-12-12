@@ -17,6 +17,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 import org.json.JSONObject
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -96,7 +97,7 @@ private const val pauseDocumentMedia = """
 """
 
 @Composable
-internal fun WebVideo(target: WebPlayback, savedPosition: Double?, savedPaused: Boolean,
+internal fun WebVideo(target: WebPlayback, source: String, prefs: ReaderPreferences, savedPosition: Double?, savedPaused: Boolean,
                       onPosition: (Double, Boolean) -> Unit, onFullscreen: (Boolean) -> Unit, onFailure: (String) -> Unit) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val active = remember(target) { AtomicBoolean(true) }
@@ -116,6 +117,28 @@ internal fun WebVideo(target: WebPlayback, savedPosition: Double?, savedPaused: 
     var document by remember(target) { mutableIntStateOf(0) }
     var backgroundDocument by remember(target) { mutableIntStateOf(-1) }
     var initialized by remember(target) { mutableStateOf(false) }
+    val context = LocalContext.current
+    LaunchedEffect(browser, document, source, prefs.confirmed) {
+        val view = browser ?: return@LaunchedEffect
+        val address = view.url ?: return@LaunchedEffect
+        if (!prefs.confirmed || document == 0) return@LaunchedEffect
+        val manifest = try {
+            JSONObject(sourceCall(context, prefs.proxy) { service, request -> service.sourceManifest(source, request) })
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+          catch (_: Exception) { return@LaunchedEffect }
+        val uri = runCatching { android.net.Uri.parse(address) }.getOrNull() ?: return@LaunchedEffect
+        val host = uri.host ?: return@LaunchedEffect
+        val domains = manifest.optJSONArray("domains") ?: return@LaunchedEffect
+        if (!uri.scheme.equals("https", true) || (uri.port != -1 && uri.port != 443) ||
+            (0 until domains.length()).none { i ->
+                val domain = domains.optString(i).trim('.').lowercase()
+                domain.isNotEmpty() && (host.equals(domain, true) || host.endsWith(".$domain", true))
+            }) return@LaunchedEffect
+        val confirmation = manifest.optJSONObject("network")?.optJSONObject("confirmation") ?: return@LaunchedEffect
+        if (!active.get() || view.url != address) return@LaunchedEffect
+        runDeclarativeConfirmation(view, address, confirmation, Handler(Looper.getMainLooper()),
+            { !active.get() || view.url != address || !prefs.confirmed }) { _ -> }
+    }
     var fullscreenView by remember { mutableStateOf<View?>(null) }
     var fullscreenCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
     val fullscreenChanged by rememberUpdatedState(onFullscreen)
@@ -170,6 +193,7 @@ internal fun WebVideo(target: WebPlayback, savedPosition: Double?, savedPaused: 
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             try {
                 profile = PlayerProfiles.open(view)
+                installChallengeInput(view)
                 settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
@@ -181,7 +205,7 @@ internal fun WebVideo(target: WebPlayback, savedPosition: Double?, savedPaused: 
                     setSupportMultipleWindows(true)
                     javaScriptCanOpenWindowsAutomatically = false
                 }
-                CookieManager.getInstance().setAcceptThirdPartyCookies(view, false)
+                WebViewCompat.getProfile(view).cookieManager.setAcceptThirdPartyCookies(view, false)
                 setDownloadListener { _, _, _, _, _ -> }
                 webChromeClient = object : WebChromeClient() {
                     override fun onShowCustomView(customView: View, callback: CustomViewCallback) {
@@ -199,11 +223,13 @@ internal fun WebVideo(target: WebPlayback, savedPosition: Double?, savedPaused: 
                 }
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
-                        !navigation(request.url.toString(), !request.isForMainFrame)
+                        !(!request.isForMainFrame && isCloudflareChallengeResource(request.url.toString())) &&
+                            !navigation(request.url.toString(), !request.isForMainFrame)
                     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                         val url = request.url.toString()
                         val allowed = when {
                             request.isForMainFrame -> navigation(url, false)
+                            isCloudflareChallengeResource(url) -> true
                             request.requestHeaders.any { (k,v) -> k.equals("Sec-Fetch-Dest", true) && v in setOf("frame","iframe","object","embed") } ->
                                 navigation(url, true)
                             else -> synchronized(active) { active.get() && target.allowsResource(url) }
@@ -218,6 +244,7 @@ internal fun WebVideo(target: WebPlayback, savedPosition: Double?, savedPaused: 
                     }
                     override fun onPageFinished(view: WebView, url: String) {
                         if (active.get() && navigation(url, false)) {
+                            observeChallengeInput(view, url) { active.get() && navigation(url, false) }
                             // Chromium 的独立媒体文档有时将百分比布局解析为零高。
                             // 仅修正浏览器生成的空画面，嵌有播放器的普通网页自行布局。
                             view.evaluateJavascript("""

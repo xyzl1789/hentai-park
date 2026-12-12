@@ -1,6 +1,6 @@
-import { DetailTag, DetailTagActions } from './detail-tag-actions.js';
+import { CombinedTagSearch, DetailTag, DetailTagActions } from './detail-tag-actions.js';
 import { useContext, useEffect, useState, type ReactNode } from 'react';
-import { EmptyState, StatusMessage } from '@hentai-park/design-system';
+import { EmptyState, StatusMessage, showToast } from '@hentai-park/design-system';
 import { workIdentityKey, type WorkTag } from '@hentai-park/domain-model';
 import { api, type ApiChapter } from '../api.js';
 import { SourceNames, navigateClick } from '../app/app-context.js';
@@ -8,6 +8,7 @@ import { mediaLabels } from '../browse-ui.js';
 import { CategoryEditor, ChapterDownloads } from '../collection-controls.js';
 import { WorkDetails, WorkFacts } from '../content-controls.js';
 import { CoverImage } from '../cover-image.js';
+import { MetadataCodeSearch } from '../ranking-search.js';
 import { GameResources, TavernSourcePanel } from '../extended-pages.js';
 import { t } from '../i18n.js';
 import { TranslateText } from '../language-tools.js';
@@ -29,6 +30,41 @@ const NAMESPACE_LABELS: Record<string, string> = {
   mixed: '混合',
   other: '其他标签',
 };
+
+function WorkIdentityActions({ title, id, code, address }: {
+  title: string; id: string; code: unknown; address?: string;
+}) {
+  const [error, setError] = useState(false);
+  let url: string | undefined;
+  try {
+    const original = new URL(address ?? '');
+    if (original.protocol === 'https:' && !original.username && !original.password) url = original.href;
+  } catch { /* An absent or invalid original is not a shareable link. */ }
+  const copy = async (value: string) => {
+    setError(false);
+    try { await navigator.clipboard.writeText(value); showToast(t('已复制'), 'success'); }
+    catch { setError(true); }
+  };
+  const share = async () => {
+    if (!url) return;
+    setError(false);
+    try { await navigator.share({ title, text: title, url }); }
+    catch (e) { if (!(e instanceof DOMException && e.name === 'AbortError')) setError(true); }
+  };
+  const nativeShare = !!url && typeof navigator.share === 'function' &&
+    (!navigator.canShare || navigator.canShare({ title, text: title, url }));
+  return <div className="action-row">
+    <button type="button" className="chip" onClick={() => void copy(title)}>{t('复制标题')}</button>
+    <button type="button" className="chip" onClick={() => void copy(id)}>{t('复制作品编号')}</button>
+    {typeof code === 'string' && code.trim() && code !== id &&
+      <button type="button" className="chip" onClick={() => void copy(code)}>{t('复制资料编号')}</button>}
+    {url && <a className="secondary-link" href={url} target="_blank" rel="noopener noreferrer">{t('打开原站')}</a>}
+    {url && (nativeShare
+      ? <button type="button" className="chip" onClick={() => void share()}>{t('分享链接')}</button>
+      : <button type="button" className="chip" onClick={() => void copy(title + '\n' + url)}>{t('复制标题与链接')}</button>)}
+    {error && <p role="alert">{t('操作失败，请重试')}</p>}
+  </div>;
+}
 
 export function WorkPage({
   parts,
@@ -198,6 +234,7 @@ export function WorkPage({
         {message ? <p role="status">{message}</p> : null}
         {updateRead.error ? <button className="chip" onClick={updateRead.retry}>{t('标为已读')}</button> : null}
         {tagSheet}
+        <CombinedTagSearch key={workIdentityKey({source,id})} tags={work.tags ?? []} maxTerms={work.tagSearchMaxTerms} maxLength={work.tagSearchMaxLength} navigate={navigate} />
         {renderArticleReader([source, id, firstReadable.chapterId].map(encodeURIComponent))}
         <details className="detail-secondary">
           <summary>{t('更多')}</summary>
@@ -205,9 +242,7 @@ export function WorkPage({
           <div className="tag-row">
             {(work.tags ?? []).map(renderTag)}
           </div>
-          <a className="secondary-link" href={work.sourceUrl} target="_blank" rel="noopener noreferrer">
-            {t('打开原站')}
-          </a>
+          <WorkIdentityActions key={workIdentityKey({ source, id })} title={work.title} id={id} code={work.workCode} address={work.sourceUrl} />
           {chapters.length > 1 ? (
             <ul className="chapter-list">
               {chapters.map((chapter) => (
@@ -327,15 +362,7 @@ export function WorkPage({
 
                 <div className="action-row">
                   {work.capabilities.metadataOnly && typeof work.workCode === 'string' && work.workCode ? (
-                    <a
-                      className="primary-link"
-                      href={'/search?q=' + encodeURIComponent(work.workCode) + '&scope=all'}
-                      onClick={(event) =>
-                        navigateClick(event, navigate, '/search?q=' + encodeURIComponent(work.workCode!) + '&scope=all')
-                      }
-                    >
-                      {t('用编号搜索')}
-                    </a>
+                    <MetadataCodeSearch category={work.category ?? ''} keyword={work.workCode} navigate={navigate} />
                   ) : null}
                   {primaryChapter ? (
                     <a
@@ -429,13 +456,12 @@ export function WorkPage({
               <details className="detail-secondary">
                 <summary>{t('更多')}</summary>
                 {work.tags?.length ? <TagPackReminder source={source} /> : null}
-                <a className="secondary-link" href={work.sourceUrl} target="_blank" rel="noopener noreferrer">
-                  {t('打开原站')}
-                </a>
+                <WorkIdentityActions key={workIdentityKey({ source, id })} title={work.title} id={id} code={work.workCode} address={work.sourceUrl} />
               </details>
             </section>
 
             {tagSheet}
+            <CombinedTagSearch key={workIdentityKey({source,id})} tags={work.tags ?? []} maxTerms={work.tagSearchMaxTerms} maxLength={work.tagSearchMaxLength} navigate={navigate} />
 
             {!work.capabilities.metadataOnly &&
             !webVideoOnly &&

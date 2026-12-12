@@ -1,5 +1,5 @@
 use super::{
-    plugins::{base, CONTRACT},
+    plugins::{base, official_rest, CONTRACT},
     *,
 };
 use serde::Deserialize;
@@ -46,11 +46,8 @@ impl DictionaryIndex {
             return Err(SourceFailure::Unsupported);
         }
         let mut entries = BTreeMap::new();
-        for entry in index.packs {
-            let (commit, path) = entry
-                .url
-                .strip_prefix(base())
-                .and_then(|s| s.strip_prefix('/'))
+        for mut entry in index.packs {
+            let (commit, path) = official_rest(&entry.url)
                 .and_then(|s| s.split_once('/'))
                 .ok_or(SourceFailure::Unsupported)?;
             if !park_storage::recovery::valid_key(&entry.source)
@@ -72,6 +69,7 @@ impl DictionaryIndex {
             {
                 return Err(SourceFailure::Unsupported);
             }
+            entry.url = format!("{}/{commit}/{path}", base());
             if entries
                 .insert((entry.source.clone(), entry.locale.clone()), entry)
                 .is_some()

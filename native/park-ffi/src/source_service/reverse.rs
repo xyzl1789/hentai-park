@@ -261,12 +261,7 @@ impl SourceService {
         let checked = downloads::checked(raw)?;
         if checked.get("browser").is_some() {
             let browser = checked.get("browser").cloned().ok_or(SourceFailure::Unsupported)?;
-            let domains = manifest["domains"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>();
+            let domains = SourceService::declared_domains(&manifest);
             let valid_url = |value: &Value| {
                 let Some(raw) = value.as_str() else { return false };
                 let Ok(url) = Url::parse(raw) else { return false };

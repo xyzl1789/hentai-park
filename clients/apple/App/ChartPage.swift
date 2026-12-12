@@ -80,6 +80,7 @@ import SwiftUI
 }
 
 @MainActor private struct ChartResults: View {
+  @Environment(\.openURL) private var openURL
   let session: ProgressSession
   let library: SourceLibrary
   let chart: SiteChart
@@ -102,9 +103,14 @@ import SwiftUI
   @State private var loading = true
   @State private var error: String?
   @State private var revision = 0
+  @State private var replacing=false
+  @State private var expanded=Set<String>()
+  @State private var revealBlocked=false
+  @State private var confirmReveal=false
   @State private var original: URL?
   @State private var originalReady = false
   @State private var originalFailed = false
+  @State private var failedExternal:URL?
   @State private var search: String?
   @State private var work: String?
   @State private var info: SiteWork?
@@ -137,19 +143,34 @@ import SwiftUI
           if !chart.metric.isEmpty { Text(chart.metric) }
           if let definitions, !definitions.isEmpty { Button(tr("筛选")) { filters = true } }
           Button(tr("排行榜配置")) { configuring = true }
+          Button(tr("刷新")){replacing=true;revision+=1}
+            .disabled(loading || committing).accessibilityIdentifier("chart-refresh-current")
+          Button(tr(revealBlocked ? "隐藏已屏蔽内容":"显示已屏蔽内容")){
+            if revealBlocked {setReveal(false)}else{confirmReveal=true}
+          }.disabled(committing).accessibilityIdentifier("chart-reveal-this-board")
           ForEach(rows) { row in
             VStack(alignment: .leading, spacing: 6) {
-              HStack {
-                if let rank = row.rankingPosition { Text(String(rank)).monospacedDigit() }
-                if let own = chart.workID(for: row) { Button(row.title) { work = own } }
-                else if chart.kind == "seller" { Text(row.title) }
-                else { Button(row.title) { search = row.rankingKeyword } }
-              }
+              Button {
+                if expanded.contains(row.id){expanded.remove(row.id)}else{expanded.insert(row.id)}
+              } label: {
+                VStack(alignment:.leading,spacing:3){
+                  Text(row.title).font(.headline)
+                  if let rank=row.rankingPosition {Text(tr("第 {rank} 名").replacingOccurrences(of:"{rank}",with:String(rank)))}
+                  if let s=row.subtitle,!s.isEmpty {Text(s)}
+                  if let s=row.description,!s.isEmpty {Text(s)}
+                  if let n=row.rankingWorkCount {Text(tr("作品数：{count}").replacingOccurrences(of:"{count}",with:String(n)))}
+                }.lineLimit(expanded.contains(row.id) ? nil:2).frame(maxWidth:.infinity,alignment:.leading)
+              }.buttonStyle(.plain).accessibilityValue(tr(expanded.contains(row.id) ? "收起":"展开"))
+              if let own=chart.workID(for:row) {Button(tr("打开")){work=own}.buttonStyle(.borderless)}
+              else if chart.kind != "seller" {Button(tr("搜索")){search=row.rankingKeyword}.buttonStyle(.borderless)}
               if chart.kind == "work" && !candidates.isEmpty { Button(tr("详情")) { info = row }.buttonStyle(.borderless) }
               if let url = row.rankingLink {
                 if chart.owns(url) {
                   Button(tr("打开原站")) { originalReady = false; originalFailed = false; original = url }.buttonStyle(.borderless)
-                } else { Link(tr("打开原站"), destination: url).buttonStyle(.borderless) }
+                } else {
+                  Button(tr("在浏览器中打开")) {failedExternal=nil;openURL(url){ok in if !ok{failedExternal=url}}}.buttonStyle(.borderless)
+                  if failedExternal==url {Text(tr("无法打开原站，请稍后重试")).foregroundStyle(.secondary)}
+                }
               }
             }
           }
@@ -174,19 +195,23 @@ import SwiftUI
           try Task.checkCancellation()
           definitions = defs; values = resolved
         }
+        let reset=replacing, n=reset ? 1:page, start=reset ? 0:offset, token=reset ? nil:cursor
         let result = try await prompt.perform {
-          try await session.chartPage(library, chart: chart, page: page, offset: offset, cursor: cursor, values: values, confirmation: $0)
+          try await session.chartPage(library, chart: chart, page:n, offset:start, cursor:token, values: values, confirmation: $0,revealBlocked:revealBlocked)
         }
         try Task.checkCancellation()
-        var ids = Set(rows.map(\.id))
-        rows.append(contentsOf: result.items.filter { ids.insert($0.id).inserted })
-        cursor = result.cursor; more = result.hasNext; offset += result.receivedCount; page += 1
+        rows=SourceResultsMerge.page(rows,result.items,replace:reset,id:\.id)
+        expanded.formIntersection(Set(rows.map(\.id)))
+        cursor=result.cursor;more=result.hasNext;offset=start+result.receivedCount;page=n+1;replacing=false
       } catch { if !Task.isCancelled { self.error = siteMessage(error) } }
     }.siteConfirmation(prompt, tr: tr)
+    .alert(tr("内容已屏蔽"),isPresented:$confirmReveal){
+      Button(tr("取消"),role:.cancel){};Button(tr("继续")){setReveal(true)}
+    }
     .sheet(isPresented: $filters) {
       PluginFilterForm(localize: chart.localized, definitions: definitions ?? [], values: values, tr: tr) { next, _ in
         let state = try await session.rememberChart(chart, values: next)
-        saved(state); values = next; page = 1; offset = 0; cursor = nil; rows = []; more = true; revision += 1
+        saved(state); values = next; page = 1; offset = 0; cursor = nil; rows = []; expanded=[];more = true;replacing=false; revision += 1
       }
     }
     .sheet(isPresented: $configuring) {
@@ -208,6 +233,10 @@ import SwiftUI
         Button(tr("返回")) { configuring = false }
       }.padding().disabled(committing)
     }
+  }
+
+  private func setReveal(_ value:Bool){
+    revealBlocked=value;rows=[];expanded=[];page=1;offset=0;cursor=nil;more=true;replacing=true;revision+=1
   }
 
   private func configure(search: String? = nil, detail: String? = nil) {
@@ -429,8 +458,9 @@ import SwiftUI
           Button(tr("返回"), action: detail != nil || selectedID != nil ? closeDetail : back)
           if let detail {
             Text(detail.title).font(.headline)
-            if let code = detail.code { Text(code) }
+            ReferenceCodeActions(session:session,code:detail.code,domain:chart.category,locale:locale,incognito:incognito,tr:tr)
             if let description = detail.description { Text(description) }
+            if let site {ReferenceResources(session:session,library:library,site:site,item:detail,tr:tr).id([site.key,detail.id])}
           } else {
             Text(row.title).font(.headline)
             if let error { Text(tr(error)); Button(tr("重试")) { attempt += 1 } }
@@ -441,7 +471,7 @@ import SwiftUI
               ForEach(references) { item in Button(item.title) { automatic = false; selectedID = item.id; attempt += 1 } }
               ForEach(works) { item in Button(item.title) { automatic = false; work = item.id } }
             }
-            if preferred.flatMap({ key in sites.first { $0.key == key } }) == nil {
+            if !loading && (error != nil || (references.isEmpty && works.isEmpty) || preferred.flatMap({ key in sites.first { $0.key == key } }) == nil) {
               ForEach(ordered.filter { $0.key != site?.key }) { other in Button(other.name ?? other.key) { switchSite(other) } }
             }
           }
@@ -456,17 +486,20 @@ import SwiftUI
         if site.metadataDetail && (site.metadataSearch || site.key == chart.site.key) {
           if selectedID == nil && site.key == chart.site.key { selectedID = row.id; automatic = true }
           if selectedID == nil {
-            references = try await prompt.perform { try await session.chartReferences(library, site: site, chart: chart, row: row, confirmation: $0) }
+            let found = try await prompt.perform { try await session.chartReferences(library, site: site, chart: chart, row: row, confirmation: $0) }
+            try Task.checkCancellation();guard self.site?.key==site.key else{return};references=found
             let exact = references.filter { $0.matches(row) }
             if exact.count == 1 { selectedID = exact[0].id; automatic = true }
           }
           if let selectedID {
-            detail = try await prompt.perform { try await session.chartReference(library, site: site, chart: chart, row: row, referenceID: selectedID, confirmation: $0) }
+            let found = try await prompt.perform { try await session.chartReference(library, site: site, chart: chart, row: row, referenceID: selectedID, confirmation: $0) }
+            try Task.checkCancellation();guard self.site?.key==site.key && self.selectedID==selectedID else{return};detail=found
           }
         } else if site.search == true && site.detail {
-          works = try await prompt.perform {
+          let found = try await prompt.perform {
             try await session.sitePage(library, site: site, keyword: row.rankingKeyword, page: 1, cursor: nil, confirmation: $0).items
           }
+          try Task.checkCancellation();guard self.site?.key==site.key else{return};works=found
           let exact = works.filter { $0.matchesChartWork(row) }
           if exact.count == 1 { automatic = true; work = exact[0].id }
         }
@@ -479,6 +512,6 @@ import SwiftUI
   }
 
   private func switchSite(_ next: InstalledSite) {
-    choice = next.key; works = []; references = []; detail = nil; work = nil; selectedID = nil; attempt += 1
+    choice = next.key; works = []; references = []; detail = nil; work = nil; selectedID = nil;automatic=false;attempt += 1
   }
 }

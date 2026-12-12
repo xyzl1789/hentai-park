@@ -11,7 +11,7 @@ flate2 = "1"
 cookie = "0.18"
 cookie_store = "0.22"
 http = "1"
-hyper = { version = "1", features = ["http1","client"] }
+hyper = { version = "1", features = ["http1","http2","client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 psl = "2"

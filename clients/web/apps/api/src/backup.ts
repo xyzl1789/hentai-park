@@ -1,3 +1,4 @@
+import {nativeCookieJar} from '@hentai-park/source-host';
 import {validatePreferences,workCollectionResourceKey,subscriptionResourceKey} from '@hentai-park/domain-model';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
@@ -309,8 +310,28 @@ function upsert(db: DatabaseSync, descriptor: Table, row: Row) {
 }
 export function exportBackup(db: DatabaseSync, include: string[] = defaults, privateSnapshots?:Record<string,Row>,sourceSettingsSnapshots?:Record<string,{settings:Row;updatedAt:string}>,connectionSecretSnapshots?:TavernConnectionSecretSnapshot[]): Row {
     const selected = includes(include);
+    if (selected.includes('tavernEdits') && db.prepare(
+        'SELECT 1 FROM tavern_edits e LEFT JOIN tavern_assets a ON a.asset_id=e.asset_id WHERE a.asset_id IS NULL LIMIT 1',
+    ).get()) invalid('tavernEdits.reference');
     const payload: Row = { manifest: { format: 'hentai-park-web-backup', version: 1, createdAt: new Date().toISOString(), includes: selected } };
     const downloadLines: Record<string,string> = Object.create(null);
+    // Older catalogs persisted an empty optional source category on some works.
+    // Repair only the portable copy and prefer the installed source's declared category.
+    const categoryBySource = new Map<string,string>();
+    const portableCategory = (sourceKey:string) => {
+        const cached = categoryBySource.get(sourceKey);
+        if (cached) return cached;
+        const raw = db.prepare('SELECT manifest_json FROM source_registry WHERE source=?').get(sourceKey)?.manifest_json;
+        let category = 'other';
+        if (typeof raw === 'string') {
+            try {
+                const declared = JSON.parse(raw)?.category;
+                if ((sourceContract.categories as readonly string[]).includes(declared)) category = declared;
+            } catch { /* Removed or unreadable source: retain the work as unclassified. */ }
+        }
+        categoryBySource.set(sourceKey, category);
+        return category;
+    };
     for (const name of selected) {
         if(name==='tavernConnectionSecrets'){
             const stored=db.prepare('SELECT connection_id,secret_cipher FROM tavern_connections').all();
@@ -328,6 +349,7 @@ export function exportBackup(db: DatabaseSync, include: string[] = defaults, pri
         const rows:Row[] = name==='accounts'&&privateSnapshots?Object.entries(privateSnapshots).map(([source,state])=>({source,account_json:JSON.stringify(state),updated_at:new Date().toISOString()})):name==='sourceSettings'&&sourceSettingsSnapshots?Object.entries(sourceSettingsSnapshots).map(([source,state])=>({source,settings_json:JSON.stringify(state.settings),updated_at:state.updatedAt})):db.prepare(`SELECT ${Object.keys(descriptor.fields).join(',')} FROM ${descriptor.table}`).all() as unknown as Row[];
         payload[name] = rows.filter(row => name !== 'settings' || !String(row.key).startsWith('__') && !sensitive.test(String(row.key))).filter(row => name !== 'eventReadStates' || !!db.prepare('SELECT 1 FROM subscription_events WHERE event_id=?').get(String(row.event_id))).map(row => {
             const result:Row = { ...row };
+            if(name==='works' && result.category==='') result.category=portableCategory(String(result.source));
             if(name==='sourceSettings'){const manifest=JSON.parse(String(db.prepare('SELECT manifest_json FROM source_registry WHERE source=?').get(String(row.source))?.manifest_json??'null'));if(!manifest)invalid('sourceSettings.source');result.settings_json=JSON.stringify(ordinarySourceSettings(manifest,JSON.parse(String(row.settings_json)),true));}
             for (const [key, value] of Object.entries(result)) {
                 if (key.endsWith('_json') && value !== null) {
@@ -738,10 +760,13 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
             catIdByName.set(String(existing.name), String(existing.id));
         }
     }
+    const importedNames = new Set<string>();
     for (const [idx, c] of (Array.isArray(lib.categories) ? (lib.categories as Row[]) : []).entries()) {
         if (!c || typeof c.name !== 'string' || !c.name.trim()) continue;
         const name = c.name.trim().slice(0, 128);
         const id = catIdByName.get(name) ?? `cat-${createHash('sha256').update(name).digest('hex').slice(0, 16)}`;
+        if (importedNames.has(name)) continue;
+        importedNames.add(name);
         catIdByName.set(name, id);
         categories.push({
             id,
@@ -809,7 +834,7 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
     };
 
     for (const w of Array.isArray(lib.works) ? (lib.works as Row[]) : []) {
-        if (!w || typeof w.source !== 'string' || !isSourceKey(w.source) || typeof w.id !== 'string' || !w.id) continue;
+        if (!w || typeof w.source !== 'string' || !isSourceKey(w.source) || typeof w.id !== 'string' || !w.id) invalid('library.works');
         ensureAndroidWork(w.source, w.id, w.item);
         if (w.readerMode === null || typeof w.readerMode === 'number' && Number.isInteger(w.readerMode) && readerModes[w.readerMode]) {
             worksMap.get(`${w.source}\0${w.id}`)!.reader_mode = w.readerMode === null ? null : readerModes[w.readerMode];
@@ -830,7 +855,7 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
     }
 
     for (const h of Array.isArray(lib.history) ? (lib.history as Row[]) : []) {
-        if (!h || typeof h.source !== 'string' || !isSourceKey(h.source) || typeof h.workId !== 'string' || !h.workId) continue;
+        if (!h || typeof h.source !== 'string' || !isSourceKey(h.source) || typeof h.workId !== 'string' || !h.workId) invalid('library.history');
         ensureAndroidWork(h.source, h.workId, h.item);
         const cid = typeof h.chapterId === 'string' && h.chapterId ? h.chapterId : null;
         if (cid) {
@@ -877,9 +902,7 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
             !c.workId ||
             typeof c.chapterId !== 'string' ||
             !c.chapterId
-        ) {
-            continue;
-        }
+        ) invalid('library.chapters');
         ensureAndroidWork(c.source, c.workId, { id: c.workId, title: c.workId });
         const cKey = `${c.source}\0${c.workId}\0${c.chapterId}`;
         const updatedEpoch = Math.max(Number(c.progressUpdatedAt ?? 0), Number(c.positionUpdatedAt ?? 0), Number(c.dateRead ?? 0));
@@ -918,7 +941,20 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
         }
     }
 
-    const includesList = ['categories', 'works', 'chapters', 'library', 'history', ...(settingsRows.length ? ['settings'] : [])];
+    const cookies: Row[] = [];
+    const nativeSources = raw.sources === undefined ? {} : object(raw.sources, 'sources');
+    for (const [key, files] of Object.entries(object(nativeSources.cookies ?? {}, 'sources.cookies'))) {
+        if (!isSourceKey(key)) invalid('sources.cookies.source');
+        const installed = db?.prepare('SELECT manifest_json FROM source_registry WHERE source=?').get(key);
+        const manifest = installed && JSON.parse(String(installed.manifest_json));
+        try {
+            if (manifest) validateManifest(manifest);
+            // Only the installed manifest grants cookie scope; a backup may not authorize its own domains.
+            const jar = nativeCookieJar(files, manifest?.domains ?? []);
+            if (manifest && jar.cookies.length) cookies.push({source:key, cookies:jar, updated_at:createdAtIso});
+        } catch { invalid('sources.cookies'); }
+    }
+    const includesList = ['categories', 'works', 'chapters', 'library', 'history', ...(settingsRows.length ? ['settings'] : []), ...(cookies.length ? ['cookies'] : [])];
     return {
         manifest: {
             format: 'hentai-park-web-backup',
@@ -931,6 +967,7 @@ export function normalizeIncomingBackup(input: unknown, db?: DatabaseSync): Row 
         chapters: [...chaptersMap.values()],
         library: libraryRows,
         history: [...historyMap.values()],
+        ...(cookies.length ? {cookies} : {}),
         ...(settingsRows.length ? { settings: settingsRows } : {}),
     };
 }

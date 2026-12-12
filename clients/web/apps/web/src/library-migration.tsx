@@ -19,6 +19,7 @@ export function LibraryMigration({
   onComplete: (failed: LibraryEntry[]) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [batch, setBatch] = useState<LibraryEntry[]>([]);
   const [index, setIndex] = useState(0);
   const [keyword, setKeyword] = useState('');
   const [source, setSource] = useState('__all__');
@@ -33,7 +34,7 @@ export function LibraryMigration({
   const [failed, setFailed] = useState<LibraryEntry[]>([]);
   const searchGeneration = useRef(0);
 
-  const current = items[index];
+  const current = batch[index];
   const currentWork = works.find((work) => work.source === current?.source && work.workId === current?.workId);
   const kind = currentWork?.mediaKind;
   const canCopyProgress = !incognito && kind !== 'game';
@@ -115,6 +116,20 @@ export function LibraryMigration({
     }
   };
 
+  // The live shelf can change after each migration. Advance through the selection
+  // taken when the sheet opened; a skipped item stays selected for a later try.
+  const advance = (remaining: LibraryEntry[]) => {
+    searchGeneration.current += 1;
+    setFailed(remaining);
+    if (index + 1 >= batch.length) {
+      setOpen(false);
+      onComplete(remaining);
+    } else {
+      setResults([]);
+      setIndex(index + 1);
+    }
+  };
+
   const migrate = async (target: ApiWork) => {
     if (!current || busy) return;
     setBusy(true);
@@ -130,7 +145,6 @@ export function LibraryMigration({
         progress: canCopyProgress && copyProgress,
         removeOld,
       });
-      setFailed((value) => value.filter((item) => item !== current));
       setNotice(
         result.removed
           ? t('已迁移到新的站点')
@@ -138,14 +152,7 @@ export function LibraryMigration({
             ? t('已复制到新的站点；未匹配的进度保留在原收藏中')
             : t('已复制到新的站点'),
       );
-      const nextIndex = index + 1;
-      if (nextIndex >= items.length) {
-        onComplete(failed.filter((item) => item !== current));
-        setOpen(false);
-      } else {
-        setIndex(nextIndex);
-        setResults([]);
-      }
+      advance(failed.filter((item) => item !== current));
     } catch (reason) {
       setFailed((value) => [...value.filter((item) => item !== current), current]);
       setError(errorMessage(reason));
@@ -154,7 +161,7 @@ export function LibraryMigration({
     }
   };
 
-  if (!items.length) return null;
+  if (!items.length && !open) return null;
 
   return (
     <>
@@ -162,6 +169,7 @@ export function LibraryMigration({
         className="chip"
         disabled={busy}
         onClick={() => {
+          setBatch([...items]);
           setFailed([]);
           setIndex(0);
           setOpen(true);
@@ -186,13 +194,20 @@ export function LibraryMigration({
           ) : null}
           <div>
             <strong>
-              {t('第 {value0}/{value1} 项', { value0: index + 1, value1: items.length })} · {currentWork?.title ?? current?.workId}
+              {t('第 {value0}/{value1} 项', { value0: index + 1, value1: batch.length })} · {currentWork?.title ?? current?.workId}
             </strong>
             <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
               {current?.source}
             </p>
           </div>
         </div>
+
+        {batch.length > 1 && current ? (
+          <button type="button" className="chip" disabled={busy}
+            onClick={() => advance([...failed.filter(item => item !== current), current])}>
+            {t('跳过')}
+          </button>
+        ) : null}
 
         <div className="form-row">
           <label>

@@ -36,7 +36,7 @@ public static class PublicContract
         new("ar", "العربية", "ar"),
     ];
 
-    public const string OfficialRepositoryBase = "https://raw.githubusercontent.com/drdon1234/Hentai-Park";
+    public const string OfficialRepositoryBase = "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park";
     public static IReadOnlyList<string> OfficialChannels { get; } = ["sources", "reverse-search", "metadata"];
     public const string OfficialTagTranslationsChannel = "tag-translations";
 }

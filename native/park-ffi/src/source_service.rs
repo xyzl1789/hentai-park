@@ -9,6 +9,10 @@ mod plugins;
 mod dictionaries;
 pub use dictionaries::DictionaryIndex;
 mod host_video;
+#[cfg(target_os = "windows")]
+mod host_live;
+#[cfg(target_os = "windows")]
+pub use host_live::{host_live_lines, HostLiveGrant, HostLiveRecording};
 pub use host_video::open_host_video;
 #[cfg(target_os = "windows")]
 pub use host_video::host_episode_lines;
@@ -30,7 +34,7 @@ mod translation;
 pub(crate) use comic::RemoteChapter;
 mod discovery;
 mod manual_read;
-pub use manual_read::{BrowseResult, ManualRead};
+pub use manual_read::{BrowseResult, ManualRead, PlaybackConfirmation};
 pub use discovery::{BrowseMethod, SitePreference, SourceImages};
 mod reverse;
 pub use reverse::{ReverseCandidates, ReverseHistory, ReverseQuery};
@@ -52,6 +56,12 @@ pub use plugins::{BundledScripts, PluginChange, PluginOffer, PluginUpdates};
 pub enum SourceFailure {
     #[error("network")]
     Network,
+    #[error("connection")]
+    Connection,
+    #[error("receive_timeout")]
+    ReceiveTimeout,
+    #[error("firewall_blocked")]
+    FirewallBlocked,
     #[error("unavailable")]
     Unavailable,
     #[error("cancelled")]
@@ -79,22 +89,50 @@ pub trait SourceBrowser: Send + Sync {
     fn request(&self, source: String, payload: String) -> String;
 }
 
-struct BrowserTransportBridge(Box<dyn SourceBrowser>);
+struct BrowserTransportBridge(Arc<dyn SourceBrowser>);
 impl park_runtime::BrowserTransport for BrowserTransportBridge {
+    fn close_session(&self, source: &str, session: &str) {
+        self.0.request(source.to_owned(), serde_json::json!({"closeSession":session}).to_string());
+    }
     fn request(
         &self,
         source: &str,
         request: serde_json::Value,
-        _call: &Invocation,
+        call: &Invocation,
     ) -> std::result::Result<serde_json::Value, park_runtime::Error> {
-        let raw = self.0.request(source.to_owned(), request.to_string());
+        static NEXT_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string();
+        let mut request = request;
+        request["requestId"] = serde_json::Value::String(id.clone());
+        let browser = self.0.clone();
+        let source_owned = source.to_owned();
+        let payload = request.to_string();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || { let _ = sender.send(browser.request(source_owned, payload)); });
+        let raw = loop {
+            if let Err(error) = call.check() {
+                self.0.request(source.to_owned(), serde_json::json!({"cancelRequest":id}).to_string());
+                return Err(error);
+            }
+            match receiver.recv_timeout(Duration::from_millis(50)) {
+                Ok(value) => break value,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => return Err(park_runtime::Error::Network),
+            }
+        };
         let value: serde_json::Value = serde_json::from_str(&raw)
             .map_err(|_| park_runtime::Error::Network)?;
         if let Some(error) = value["error"].as_str() {
             return Err(match error {
                 "CANCELLED" => park_runtime::Error::Cancelled,
                 "TIMEOUT" => park_runtime::Error::Timeout,
+                "CONNECTION" => park_runtime::Error::Connection,
+                "DNS" => park_runtime::Error::Dns,
+                "CONFIG" => park_runtime::Error::Config,
+                "UNSUPPORTED" => park_runtime::Error::Unsupported,
+                "RECEIVE_TIMEOUT" => park_runtime::Error::ReceiveTimeout,
                 "BLOCKED" => park_runtime::Error::Blocked,
+                "LIMIT" => park_runtime::Error::Limit,
                 _ => park_runtime::Error::Network,
             });
         }
@@ -105,6 +143,8 @@ impl From<park_media::Error> for SourceFailure {
     fn from(error: park_media::Error) -> Self {
         match error {
             park_media::Error::Cancelled => Self::Cancelled,
+            park_media::Error::FirewallBlocked => Self::FirewallBlocked,
+            park_media::Error::ConfirmationRequired => Self::ConfirmationRequired,
             park_media::Error::Storage => Self::Storage,
             _ => Self::Unavailable,
         }
@@ -116,6 +156,12 @@ impl From<park_runtime::Error> for SourceFailure {
             park_runtime::Error::Cancelled => Self::Cancelled,
             park_runtime::Error::Storage => Self::Storage,
             park_runtime::Error::Unsupported => Self::Unsupported,
+            park_runtime::Error::Connection => Self::Connection,
+            park_runtime::Error::ReceiveTimeout => Self::ReceiveTimeout,
+            park_runtime::Error::Timeout => Self::Timeout,
+            park_runtime::Error::Network | park_runtime::Error::Dns => Self::Network,
+            park_runtime::Error::Config => Self::Configuration,
+            park_runtime::Error::Script => Self::Parse,
             _ => Self::Unavailable,
         }
     }
@@ -181,10 +227,184 @@ impl SourceService {
             })
     }
 }
+struct BrowserMediaBridge {
+    browser: Arc<dyn park_runtime::BrowserTransport>,
+    sessions: Arc<Sessions>,
+}
+
+impl BrowserMediaBridge {
+    #[allow(clippy::too_many_arguments)]
+    fn request_with_policy(
+        &self,
+        source: &str,
+        origin: &Url,
+        domains: &[String],
+        url: &Url,
+        headers: &[(String, String)],
+        limit: usize,
+        credentials: &str,
+        redirect: &str,
+        image_domains: Option<&[String]>,
+        media_session: Option<&str>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> std::result::Result<park_media::BrowserResponse, park_net::Error> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let mut safe_headers = serde_json::Map::new();
+        for (name, value) in headers {
+            let lower = name.to_ascii_lowercase();
+            if matches!(lower.as_str(), "accept" | "accept-language" | "referer" | "origin") {
+                safe_headers.insert(name.clone(), serde_json::Value::String(value.clone()));
+            }
+        }
+        let mut document_domains = domains.to_vec();
+        if let Some(host) = origin.host_str() {
+            if !document_domains.iter().any(|domain| domain == host) {
+                document_domains.push(host.to_owned());
+            }
+        }
+        let cookies: Vec<serde_json::Value> = if credentials == "same-origin" {
+            self.sessions
+                .partition(source, Purpose::Source)
+                .and_then(|session| session.browser_seed(&document_domains))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(address, header)| serde_json::json!({"url": address, "header": header}))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut payload = serde_json::json!({
+            "url": url.as_str(),
+            "origin": origin.as_str(),
+            "domains": image_domains.unwrap_or(domains),
+            "documentDomains": document_domains,
+            "method": "GET",
+            "headers": safe_headers,
+            "credentials": credentials,
+            "redirect": redirect,
+            "cookies": cookies,
+            "maxBytes": limit,
+            "timeoutMs": 35_000,
+        });
+        if let Some(session) = media_session { payload["mediaSession"] = serde_json::json!(session); }
+        let call = Invocation::child(Duration::from_secs(45), cancel);
+        let response = self.browser.request(source, payload, &call).map_err(|e| match e {
+            park_runtime::Error::Cancelled => park_net::Error::Cancelled,
+            park_runtime::Error::Blocked => park_net::Error::Blocked,
+            park_runtime::Error::Limit => park_net::Error::Limit,
+            park_runtime::Error::Connection => park_net::Error::Connection,
+            park_runtime::Error::Dns => park_net::Error::Dns,
+            park_runtime::Error::ReceiveTimeout | park_runtime::Error::Timeout => park_net::Error::Timeout,
+            _ => park_net::Error::Network,
+        })?;
+        let status = u16::try_from(response["status"].as_u64().ok_or(park_net::Error::Network)?)
+            .map_err(|_| park_net::Error::Blocked)?;
+        if status > 599 {
+            return Err(park_net::Error::Blocked);
+        }
+        let final_url = Url::parse(response["url"].as_str().ok_or(park_net::Error::Network)?)
+            .map_err(|_| park_net::Error::Blocked)?;
+        if !park_net::public_https(&final_url) || (redirect == "error" && &final_url != url) {
+            return Err(park_net::Error::Blocked);
+        }
+        if status == 403 && response["firewallBlocked"] == true {
+            return Err(park_net::Error::FirewallBlocked);
+        }
+        if image_domains.is_some_and(|allowed| park_net::authorize(&final_url, allowed).is_err()) {
+            return Err(park_net::Error::Blocked);
+        }
+        if response["confirmationRequired"] == true {
+            return Err(park_net::Error::ConfirmationRequired);
+        }
+        let encoded = response["bodyBase64"]
+            .as_str()
+            .ok_or(park_net::Error::Network)?;
+        if encoded.len() > limit.div_ceil(3) * 4 + 4 {
+            return Err(park_net::Error::Limit);
+        }
+        let body = STANDARD.decode(encoded).map_err(|_| park_net::Error::Network)?;
+        if body.len() > limit {
+            return Err(park_net::Error::Limit);
+        }
+        Ok(park_media::BrowserResponse {
+            status,
+            url: final_url,
+            body,
+        })
+    }
+}
+
+impl park_media::BrowserFetcher for BrowserMediaBridge {
+    fn fetch(
+        &self,
+        source: &str,
+        origin: &Url,
+        domains: &[String],
+        url: &Url,
+        headers: &[(String, String)],
+        limit: usize,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> std::result::Result<park_media::BrowserResponse, park_net::Error> {
+        self.request_with_policy(
+            source,
+            origin,
+            domains,
+            url,
+            headers,
+            limit,
+            "omit",
+            "error",
+            None,
+            None,
+            cancel,
+        )
+    }
+
+    fn fetch_session(
+        &self, source: &str, session: &str, origin: &Url, domains: &[String], url: &Url,
+        headers: &[(String, String)], limit: usize, cancel: &tokio_util::sync::CancellationToken,
+    ) -> std::result::Result<park_media::BrowserResponse, park_net::Error> {
+        self.request_with_policy(source, origin, domains, url, headers, limit, "omit", "error", None, Some(session), cancel)
+    }
+
+    fn close_session(&self, source: &str, session: &str) {
+        self.browser.close_session(source, session);
+    }
+
+    fn fetch_image(
+        &self,
+        source: &str,
+        origin: &Url,
+        site_domains: &[String],
+        domains: &[String],
+        url: &Url,
+        headers: &[(String, String)],
+        limit: usize,
+        include_credentials: bool,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> std::result::Result<park_media::BrowserResponse, park_net::Error> {
+        self.request_with_policy(
+            source,
+            origin,
+            if include_credentials { site_domains } else { &[] },
+            url,
+            headers,
+            limit,
+            if include_credentials { "same-origin" } else { "omit" },
+            "follow",
+            Some(domains),
+            None,
+            cancel,
+        )
+    }
+}
+
 struct RouteHost {
     cache: PathBuf,
     sessions: Arc<Sessions>,
     transport: Arc<Transport>,
+    browser: Option<Arc<dyn park_media::BrowserFetcher>>,
+    image_routes: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
     runtime: Arc<tokio::runtime::Runtime>,
 }
 #[derive(Object)]
@@ -219,6 +439,7 @@ pub struct VideoLine {
 #[derive(Object)]
 pub struct PlaybackSession {
     inner: PlaybackRoute,
+    hls: Option<std::sync::Weak<park_media::hls::HlsClient>>,
     _runtime: Arc<tokio::runtime::Runtime>,
 }
 
@@ -233,7 +454,18 @@ fn open_source_service(
     park_domain::install_crash_diagnostics();
     let root = PathBuf::from(support).join("park");
     let sessions = Arc::new(Sessions::new(&root));
-    let routes = RouteHost::open(cache_directory, sessions.clone(), proxy, system_roots)?;
+    let routes = RouteHost::open_with_browser(
+        cache_directory,
+        sessions.clone(),
+        proxy,
+        system_roots,
+        browser.as_ref().map(|b| {
+            Arc::new(BrowserMediaBridge {
+                browser: b.clone(),
+                sessions: sessions.clone(),
+            }) as Arc<dyn park_media::BrowserFetcher>
+        }),
+    )?;
     let catalog = match browser {
         Some(browser) => SourceCatalog::new_with_browser(
             &root,
@@ -277,7 +509,7 @@ impl SourceService {
             polyfills,
             proxy,
             system_roots,
-            Some(Arc::new(BrowserTransportBridge(browser))),
+            Some(Arc::new(BrowserTransportBridge(Arc::from(browser)))),
         )
     }
     pub fn video_lines(
@@ -289,24 +521,19 @@ impl SourceService {
     ) -> Result<Arc<VideoLines>> {
         let budget = Invocation::child(Duration::from_secs(45), &request.cancelled);
         let args = [work.as_str().into(), chapter.as_str().into()];
-        let (manifest, result) = self
+        let (manifest, result, digest) = self
             .catalog
-            .invoke(&source, "videos", &args, budget.clone())?;
+            .invoke_identified(&source, "videos", &args, budget.clone(), None)?;
         let code = result["error"]["code"].as_str();
         let live = manifest["type"] == "video" && manifest["category"] == "live";
-        if code == Some("LOGIN_REQUIRED") {
-            return Err(SourceFailure::LoginRequired);
-        }
         if manifest["capabilities"]["webVideo"] == true
-            && (manifest["capabilities"]["videos"] != true
-                || code == Some("UNSUPPORTED")
-                || result["value"].as_array().is_some_and(Vec::is_empty))
+            && (code == Some("UNSUPPORTED")
+                || (result["ok"] == true && (manifest["capabilities"]["videos"] != true
+                    || result["value"].as_array().is_some_and(Vec::is_empty))))
         {
-            let (_, response) = self.catalog.invoke(&source, "webVideo", &args, budget)?;
-            if response["ok"] != true {
-                return Err(SourceFailure::Unavailable);
-            }
-            let navigation = park_net::WebNavigation::from_plugin(&response["value"])
+            let (_, response) = self.catalog.invoke_installed(&source, "webVideo", &args, budget, Some(&digest))?;
+            let value = self.playback_value(&source, &manifest, &digest, response, &request)?;
+            let navigation = park_net::WebNavigation::from_plugin(&value)
                 .map_err(|_| SourceFailure::Unsupported)?;
             return Ok(Arc::new(VideoLines {
                 live,
@@ -317,16 +544,43 @@ impl SourceService {
                 host: self.routes.clone(),
             }));
         }
-        if result["ok"] != true {
-            return Err(SourceFailure::Unavailable);
-        }
-        self.routes.lines(source, &manifest, &result["value"], live, Some((work, chapter)), &request)
+        let lines = self.playback_value(&source, &manifest, &digest, result, &request)?;
+        self.routes.lines(source, &manifest, &lines, live, Some((work, chapter)), &request)
     }
 }
 
 fn playback_runtime() -> Result<Arc<tokio::runtime::Runtime>> {
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
         .map(Arc::new).map_err(|_| SourceFailure::Unavailable)
+}
+
+impl SourceService {
+    pub(super) fn declared_domains(manifest: &serde_json::Value) -> Vec<String> {
+        park_storage::cookies::declared_domains(manifest)
+    }
+
+    pub(super) fn remote_images(
+        &self,
+        source: &str,
+        store: &ProgressStore,
+        manifest: &serde_json::Value,
+    ) -> Result<Arc<park_media::RemoteImages>> {
+        let domains = Self::declared_domains(manifest);
+        let ua = self.catalog.source_user_agent(source).ok().flatten();
+        Ok(park_media::RemoteImages::new_with_browser(
+            store.images.clone(),
+            self.routes.transport.clone(),
+            &self.routes.sessions,
+            source,
+            domains,
+            self.routes.cache.clone(),
+            &manifest["imageDecrypt"],
+            ua.as_deref(),
+            self.routes.browser.clone(),
+            &manifest["imageNetwork"],
+            self.routes.image_routes.clone(),
+        )?)
+    }
 }
 
 #[uniffi::export]
@@ -348,11 +602,21 @@ fn offline_route(file: crate::BundleFile, request: &Request) -> Result<Arc<Playb
     let runtime = playback_runtime()?;
     let inner = runtime.block_on(PlaybackRoute::offline(file.path.into(), file.resources, request.cancelled.child_token()))?;
     request.check().map_err(|_| SourceFailure::Cancelled)?;
-    Ok(Arc::new(PlaybackSession { inner, _runtime: runtime }))
+    Ok(Arc::new(PlaybackSession { inner, hls: None, _runtime: runtime }))
 }
 
 impl RouteHost {
     fn open(cache: String, sessions: Arc<Sessions>, proxy: String, system_roots: Vec<Vec<u8>>) -> Result<Arc<Self>> {
+        Self::open_with_browser(cache, sessions, proxy, system_roots, None)
+    }
+
+    fn open_with_browser(
+        cache: String,
+        sessions: Arc<Sessions>,
+        proxy: String,
+        system_roots: Vec<Vec<u8>>,
+        browser: Option<Arc<dyn park_media::BrowserFetcher>>,
+    ) -> Result<Arc<Self>> {
         let proxy = if proxy.trim().is_empty() {
             None
         } else {
@@ -366,7 +630,14 @@ impl RouteHost {
         let transport =
             Arc::new(Transport::with_system_trust(proxy, system_roots).map_err(|_| SourceFailure::Unavailable)?);
         let runtime = playback_runtime()?;
-        Ok(Arc::new(Self { cache: cache.into(), sessions, transport, runtime }))
+        Ok(Arc::new(Self {
+            cache: cache.into(),
+            sessions,
+            transport,
+            browser,
+            image_routes: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            runtime,
+        }))
     }
 
     fn lines(self: &Arc<Self>, source: String, manifest: &serde_json::Value,
@@ -384,10 +655,15 @@ impl RouteHost {
                     .partition(&source, Purpose::Media)
                     .map_err(|_| SourceFailure::Storage)?;
                 let hls =
-                    park_media::hls::HlsClient::new(self.transport.clone(), session, line)?;
+                    park_media::hls::HlsClient::new_with_browser(
+                        self.transport.clone(),
+                        session,
+                        line,
+                        source.clone(),
+                        self.browser.clone(),
+                    )?;
                 grant.extend(
-                    self
-                        .runtime
+                    self.runtime
                         .block_on(hls.variants(live, &request.cancelled))?,
                 );
             } else {
@@ -433,12 +709,16 @@ impl VideoLines {
             .partition(&self.owner, Purpose::Media)
             .map_err(|_| SourceFailure::Storage)?;
         let token = request.cancelled.child_token();
+        let mut hls = None;
         let inner = if grant.hls {
-            let client = Arc::new(park_media::hls::HlsClient::new(
+            let client = Arc::new(park_media::hls::HlsClient::new_with_browser(
                 self.host.transport.clone(),
                 session,
                 grant,
+                self.owner.clone(),
+                self.host.browser.clone(),
             )?);
+            hls = Some(Arc::downgrade(&client));
             if self.live { self.host.runtime.block_on(PlaybackRoute::live(client, token))? }
             else {self.host.runtime.block_on(PlaybackRoute::hls(
                 client,
@@ -456,12 +736,19 @@ impl VideoLines {
         };
         Ok(Arc::new(PlaybackSession {
             inner,
+            hls,
             _runtime: self.host.runtime.clone(),
         }))
     }
 }
 #[uniffi::export]
 impl PlaybackSession {
+    pub fn check_stream(&self) -> Result<()> {
+        if let Some(client) = self.hls.as_ref().and_then(std::sync::Weak::upgrade) {
+            client.check_stream()?;
+        }
+        Ok(())
+    }
     pub fn local_url(&self) -> String {
         self.inner.url().to_owned()
     }
@@ -471,3 +758,58 @@ impl PlaybackSession {
 }
 
 pub use discovery::{search_work_refs, WorkReference};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn firewall_block_has_a_distinct_user_facing_failure() {
+        let response = json!({"ok":false,"error":{"code":"BLOCKED","status":403,
+            "message":"站点拒绝了当前网络的访问，请更换网络或代理后重试"}});
+        assert!(matches!(downloads::checked(response), Err(SourceFailure::FirewallBlocked)));
+        let structured = json!({"ok":false,"error":{"code":"BLOCKED","status":403,
+            "diagnostics":{"reason":"FIREWALL_BLOCKED"}}});
+        assert!(matches!(downloads::checked(structured), Err(SourceFailure::FirewallBlocked)));
+        assert!(matches!(downloads::checked(json!({"ok":false,"error":{"code":"TIMEOUT"}})),
+            Err(SourceFailure::Timeout)));
+    }
+
+    #[test]
+    fn browser_bridge_propagates_timeout_to_platform_request() {
+        use park_runtime::BrowserTransport;
+        use std::sync::{Condvar, Mutex};
+        struct Pending(Arc<(Mutex<bool>, Condvar)>);
+        impl SourceBrowser for Pending {
+            fn request(&self, _source: String, payload: String) -> String {
+                let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                let (lock, wake) = &*self.0;
+                if value["cancelRequest"].is_string() {
+                    *lock.lock().unwrap() = true;
+                    wake.notify_all();
+                } else {
+                    let done = lock.lock().unwrap();
+                    let _ = wake.wait_timeout_while(done, Duration::from_secs(2), |done| !*done).unwrap();
+                }
+                "{\"error\":\"CANCELLED\"}".to_owned()
+            }
+        }
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let bridge = BrowserTransportBridge(Arc::new(Pending(state.clone())));
+        let call = Invocation::new(Duration::from_millis(120));
+        let started = std::time::Instant::now();
+        assert!(matches!(bridge.request("demo", json!({}), &call), Err(park_runtime::Error::Timeout)));
+        assert!(*state.0.lock().unwrap());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn declared_domains_falls_back_when_plugin_omits_domains() {
+        let m = json!({
+            "homepage": "https://nhentai.net",
+            "domains": []
+        });
+        assert_eq!(SourceService::declared_domains(&m), vec!["nhentai.net".to_owned()]);
+    }
+}

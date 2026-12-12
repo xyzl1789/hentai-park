@@ -278,6 +278,7 @@ public sealed class MainWindow : Window
             Opacity = _backStack.Count > 0 ? 1.0 : 0.4,
         };
         ToolTipService.SetToolTip(_backButton, L.Tr("返回"));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_backButton,L.Tr("返回"));
         _backButton.Click += (_, _) => NavigateBack();
         Grid.SetColumn(_backButton, 0);
         bar.Children.Add(_backButton);
@@ -328,7 +329,7 @@ public sealed class MainWindow : Window
         _globalSearchBox.QuerySubmitted += (_, args) =>
         {
             var q = args.QueryText?.Trim() ?? string.Empty;
-            if (string.IsNullOrEmpty(q)) return;
+            if (string.IsNullOrEmpty(q)) { SearchAcrossSources(""); return; }
 
             var direct = AppHost.Instance.Sources.TryResolveDirectInput(q);
             if (direct is var (srcRec, workId))
@@ -338,7 +339,7 @@ public sealed class MainWindow : Window
                 return;
             }
 
-            SearchAcrossSources(q);
+            SearchAcrossSources(q,remember:true);
         };
         centerTools.Children.Add(_globalSearchBox);
 
@@ -497,12 +498,12 @@ public sealed class MainWindow : Window
         });
     }
 
-    internal void SearchAcrossSources(string keyword, string? category = null, bool metadataOnly = false)
+    internal void SearchAcrossSources(string keyword, string? category = null, bool metadataOnly = false,bool remember=false,FrameworkElement? returnView=null)
     {
-        if (category != null && _primaryStageHost.Child is FrameworkElement directory)
+        if (returnView is null && category != null && _primaryStageHost.Child is FrameworkElement directory)
             _currentPageBuilder = () => directory;
-        var results = DiscoverAndSearchViews.CreateAggregateSearchView(keyword, CreateCallbacks(), this, category, metadataOnly);
-        NavigatePrimary(() => results);
+        var results = DiscoverAndSearchViews.CreateAggregateSearchView(keyword, CreateCallbacks(), this, category, metadataOnly,remember);
+        NavigatePrimary(() => results,true,returnView);
     }
 
     public void OpenWorkInTab(WorkItem work, bool selectImmediately)
@@ -597,7 +598,7 @@ public sealed class MainWindow : Window
                 onOpenReverseSearch: () => NavigatePrimary(() => DiscoverAndSearchViews.CreateReverseSearchView(this)),
                 onOpenHistory: OpenHistory,
                 onReferenceSearch: (keyword, category) => SearchAcrossSources(keyword, category, metadataOnly: true),
-                onDomainSearch: (keyword, category) => SearchAcrossSources(keyword, category),
+                onDomainSearch: (keyword, category) => SearchAcrossSources(keyword, category,remember:true),
                 onSearchSource: src => OpenSource(src.Key, returnView: _primaryStageHost.Child as FrameworkElement, focusSearch: true));
         Func<FrameworkElement> builder = section switch
         {
@@ -946,6 +947,7 @@ public sealed class MainWindow : Window
             if (!OpenWindows.Contains(this) || _closing) return;
             _rootGrid.FlowDirection = L.IsRtl ? FlowDirection.RightToLeft : FlowDirection.LeftToRight;
             ToolTipService.SetToolTip(_backButton, L.Tr("返回"));
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_backButton,L.Tr("返回"));
             _globalSearchBox.PlaceholderText = L.Tr("全局搜索、粘贴链接或输入番号 (Ctrl+K)");
             ((StackPanel)_incognitoPill.Child).Children.OfType<TextBlock>().Single().Text = L.Tr("无痕浏览");
 
@@ -995,6 +997,11 @@ public sealed class MainWindow : Window
     private void OnWindowActivated(object sender, WindowActivatedEventArgs args)
     {
         _active = args.WindowActivationState != WindowActivationState.Deactivated;
+        if(_active&&!_closing)_=CheckBackup();
+        static async Task CheckBackup(){
+            try{await AppHost.Instance.Backups.AutomaticIfDueAsync(AppPaths.BackupsDir);}
+            catch(Exception){/* Backup settings exposes the failed check; the next activation can retry. */}
+        }
         if (!AppSettings.Instance.AppLock) return;
         if (_active)
         {

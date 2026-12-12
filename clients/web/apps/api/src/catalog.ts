@@ -35,6 +35,16 @@ const fail = (code: string, statusCode = 502) => Object.assign(new Error(code), 
 function object(value: unknown): Row { if (!value || typeof value !== 'object' || Array.isArray(value)) throw fail('PARSE'); return value as Row; }
 function text(value: unknown, field: string, max = 2048) { if (typeof value !== 'string' || !value || value.length > max || /[\u0000-\u001f\u007f]/.test(value)) throw fail('PARSE'); return value; }
 function stableUrl(value: unknown) { if (typeof value !== 'string' || !value) return null; try { const url = new URL(value); if (url.protocol !== 'https:' || url.username || url.password || [...url.searchParams.keys()].some(key => /^(?:token|access_token|refresh_token|auth|authorization|auth_token|key|api_key|apikey|signature|sign|expires?|password|session|sessionid|x-amz-.*|x-goog-.*)$/i.test(key))) return null; return url.toString(); } catch { return null; } }
+function gameDomains(value: unknown): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 32) throw fail('PARSE');
+  const domains = new Set<string>();
+  for (const host of value) {
+    if (typeof host !== 'string' || host.length > 253 || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(host)) throw fail('PARSE');
+    domains.add(host.toLowerCase());
+  }
+  return [...domains];
+}
 type SearchState = { sources: Array<{source:string;keyword:string;page:number;cursor?:string;done:boolean}>;turn:number;pending:Row[];seen:string[] };
 type Continuation = { fingerprint: string; state: SearchState; expires: number; result?: { items: Row[]; page: { limit: number; nextCursor: string | null }; sources: Row[] } };
 export class SourceCatalog {
@@ -112,14 +122,23 @@ export class SourceCatalog {
     if (!value.cover && Array.isArray(value.coverImages) && value.coverImages.length) value.cover = typeof value.coverImages[0] === 'string' ? value.coverImages[0] : object(value.coverImages[0]).url;
     const id = text(value.id ?? value.workId, 'id', 512);const previous=this.db.db.prepare('SELECT metadata_json,cover,summary,source_url,media_kind,category FROM works WHERE source=? AND work_id=?').get(source,id);if(value.cover==='')this.covers.delete(workIdentityKey({source,id}));if(typeof value.cover==='string'&&value.cover){for(const [key,entry]of this.covers)if(entry.expires<Date.now())this.covers.delete(key);if(this.covers.size>=5000)this.covers.delete(this.covers.keys().next().value!);this.covers.set(workIdentityKey({source,id}),{url:value.cover,expires:Date.now()+30*60_000});}const title = text(value.title, 'title');
     const flags=manifest.capabilities??{};const snapshot:CapabilitySnapshot&CapabilitySet={...flags,feed:flags.feed===true,search:flags.search===true,detail:flags.detail===true,chapter:flags.chapter===true||flags.textChapter===true,videos:flags.videos===true,webVideo:flags.webVideo===true,reverseSearch:flags.reverseSearch===true,subscription:flags.subscription===true,ranking:flags.rankings===true,metadata:flags.metadataSearch===true||flags.metadataDetail===true,comments:flags.comments===true,album:flags.album===true,subscriptionUpdates:flags.subscriptionUpdates===true,postShortVideos:manifest.postShortVideos===true,metadataOnly:manifest.metadataOnly===true,reverseSearchOnly:manifest.reverseSearchOnly===true,rankingOnly:manifest.rankingOnly===true,capturedAt:new Date().toISOString(),sourceVersion:manifest.version};const kind = String(value.mediaKind ?? previous?.media_kind ?? manifest.type); if (!sourceContract.mediaKinds.includes(kind as never)) throw fail('PARSE');
-    const metadata:Row={...(previous?JSON.parse(String(previous.metadata_json??'{}')):{}),...publicMetadata(value)};if(value.tags!==undefined){if(!Array.isArray(value.tags)||value.tags.length>1000)throw fail('PARSE');const tags:WorkTag[]=[];for(const raw of value.tags){if(typeof raw==='string'){tags.push({label:text(raw,'tag'),source,keyword:raw});continue;}const group=object(raw);const members=Array.isArray(group.tags)?group.tags:[group];for(const member of members){const item=typeof member==='string'?{name:member}:object(member);const label=text(item.name??item.label,'tag.label');const keyword=item.keyword===undefined?undefined:item.keyword===''?'':text(item.keyword,'tag.keyword',512);const filters=item.filters&&typeof item.filters==='object'&&!Array.isArray(item.filters)?item.filters as WorkTag['filters']:undefined;tags.push({label,source,keyword,namespace:typeof group.namespace==='string'?group.namespace:undefined,filters});}}metadata.tags=tags;}
+    const metadata:Row={...(previous?JSON.parse(String(previous.metadata_json??'{}')):{}),...publicMetadata(value)};if(value.tags!==undefined){if(!Array.isArray(value.tags)||value.tags.length>1000)throw fail('PARSE');const tags:WorkTag[]=[];for(const raw of value.tags){if(typeof raw==='string'){tags.push({label:text(raw,'tag'),source,keyword:raw});continue;}const group=object(raw);const members=Array.isArray(group.tags)?group.tags:[group];for(const member of members){const item=typeof member==='string'?{name:member}:object(member);const label=text(item.name??item.label,'tag.label');const keyword=item.keyword===undefined?undefined:item.keyword===''?'':text(item.keyword,'tag.keyword',512);const filters=item.filters&&typeof item.filters==='object'&&!Array.isArray(item.filters)?item.filters as WorkTag['filters']:undefined;const searchTerm = typeof item.searchTerm === 'string' && item.searchTerm.trim() && item.searchTerm.length <= 512 && !/[\u0000-\u001f\u007f]/.test(item.searchTerm) ? item.searchTerm : undefined;tags.push({label,source,keyword,searchTerm,namespace:typeof group.namespace==='string'?group.namespace:undefined,filters});}}metadata.tags=tags;}
+    if (value.tags !== undefined) {
+      for (const [key, limit] of [['tagSearchMaxTerms', 1000], ['tagSearchMaxLength', 512]] as const) {
+        const max = value[key];
+        // A refreshed tag set replaces its old policy; a feed without tags doesn't.
+        if (max === undefined) delete metadata[key];
+        else if (typeof max === 'number' && Number.isInteger(max) && max >= 0) metadata[key] = Math.min(max, limit);
+        else metadata[key] = 0;
+      }
+    }
     if(value.cover!==undefined)metadata.coverAvailable=typeof value.cover==='string'&&value.cover.length>0;
     if(value.images!==undefined||value.coverImages!==undefined){const previews=value.images??value.coverImages;if(!Array.isArray(previews)||previews.length>100)throw fail('PARSE');const seen=new Set<string>();this.detailImages.set(JSON.stringify([source,id]),previews.flatMap(raw=>{const image=typeof raw==='string'?{url:raw}:object(raw);const url=contentUrl(image.url);if(seen.has(url))return [];seen.add(url);return [{url,...(image.thumbnail?{thumbnail:contentUrl(image.thumbnail)}:{})}];}));while(this.detailImages.size>1000)this.detailImages.delete(this.detailImages.keys().next().value!);}
     if(manifest.metadataOnly&&value.actors!==undefined){if(!Array.isArray(value.actors)||value.actors.length>1000||value.actors.some(actor=>typeof actor!=='string'||actor.length>512||/[\u0000-\u001f\u007f]/.test(actor)))throw fail('PARSE');metadata.actors=value.actors;}
     if(value.thumbnails!==undefined){if(!Array.isArray(value.thumbnails)||value.thumbnails.length>10000)throw fail('PARSE');this.detailThumbnails.set(JSON.stringify([source,id]),value.thumbnails.map(thumbnailValue));while(this.detailThumbnails.size>1000)this.detailThumbnails.delete(this.detailThumbnails.keys().next().value!);}
     if(manifest.metadataOnly&&value.code!==undefined)metadata.workCode=contentText(value.code,512);
     const description=value.description??value.summary??value.subtitle;const summary=description===undefined?previous?.summary??null:typeof description==='string'?description:null;
-    this.db.db.prepare('INSERT INTO works(source,work_id,title,cover,media_kind,category,summary,source_url,capability_json,source_version,updated_at,metadata_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source,work_id) DO UPDATE SET title=excluded.title,cover=excluded.cover,media_kind=excluded.media_kind,category=excluded.category,summary=excluded.summary,source_url=excluded.source_url,capability_json=excluded.capability_json,source_version=excluded.source_version,updated_at=excluded.updated_at,metadata_json=excluded.metadata_json,version=works.version+1').run(source,id,title,value.cover===undefined?previous?.cover??null:stableUrl(value.cover),kind,String(value.category ?? previous?.category ?? manifest.category),summary,stableUrl(value.url) ?? previous?.source_url ?? manifest.homepage,JSON.stringify(snapshot),manifest.version,new Date().toISOString(),JSON.stringify(metadata));
+    this.db.db.prepare('INSERT INTO works(source,work_id,title,cover,media_kind,category,summary,source_url,capability_json,source_version,updated_at,metadata_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source,work_id) DO UPDATE SET title=excluded.title,cover=excluded.cover,media_kind=excluded.media_kind,category=excluded.category,summary=excluded.summary,source_url=excluded.source_url,capability_json=excluded.capability_json,source_version=excluded.source_version,updated_at=excluded.updated_at,metadata_json=excluded.metadata_json,version=works.version+1').run(source,id,title,value.cover===undefined?previous?.cover??null:stableUrl(value.cover),kind,String((value.category === '' ? undefined : value.category) ?? (previous?.category || manifest.category)),summary,stableUrl(value.url) ?? previous?.source_url ?? manifest.homepage,JSON.stringify(snapshot),manifest.version,new Date().toISOString(),JSON.stringify(metadata));
     if(Array.isArray(value.media)&&value.presentation!=='work')this.rememberPost(source,this.normalizePost(value,source),locator??{method:'feed',params:{key:manifest.defaultFeed??manifest.feeds?.[0]?.key}});
     return this.work(source,id);
   }
@@ -542,7 +561,20 @@ export class SourceCatalog {
     }
     return {kind: 'external', urls, url: urls[0], extractionCode, extractionCodes, archivePassword};
   }
-  async onlineGame(source:string,workId:string,_sessionId:string,signal?:AbortSignal){const raw=object(await this.invoke(source,'onlineGame',{id:workId},signal));if(!['html','flash'].includes(String(raw.kind)))throw fail('PARSE');const url=contentUrl(raw.url),storageId=contentText(raw.storageId??workId,512);const navigationDomains=raw.navigationDomains===undefined?[]:raw.navigationDomains;if(!Array.isArray(navigationDomains)||navigationDomains.length>32||navigationDomains.some(domain=>typeof domain!=='string'||!/^(?:[a-z0-9-]+\.)+[a-z]{2,}$/i.test(domain)))throw fail('PARSE');if(raw.kind==='flash'){const player=contentUrl(raw.player);if(new URL(player).host!==new URL(url).host)throw fail('BLOCKED',403);return {kind:'flash',url,player,storageId,navigationDomains};}return {kind:'html',url,storageId,navigationDomains};}
+  async onlineGame(source: string, workId: string, _sessionId: string, signal?: AbortSignal) {
+    const raw = object(await this.invoke(source, 'onlineGame', { id: workId }, signal));
+    if (raw.kind !== 'html' && raw.kind !== 'flash') throw fail('PARSE');
+    const url = contentUrl(raw.url);
+    const storageId = contentText(raw.storageId ?? workId, 512);
+    const navigationDomains = gameDomains(raw.navigationDomains);
+    const resourceDomains = gameDomains(raw.resourceDomains);
+    if (raw.kind === 'flash') {
+      const player = contentUrl(raw.player);
+      if (new URL(player).host !== new URL(url).host) throw fail('BLOCKED', 403);
+      return { kind: 'flash', url, player, storageId, navigationDomains, resourceDomains };
+    }
+    return { kind: 'html', url, storageId, navigationDomains, resourceDomains };
+  }
   private getTagDictionary(source?:string):Record<string,string>{
     const langRow=this.db.db.prepare("SELECT value_json FROM app_settings WHERE key='language'").get();
     const locale=langRow?String(JSON.parse(String(langRow.value_json))||'zh-Hans'):'zh-Hans';
@@ -623,13 +655,33 @@ export class SourceCatalog {
     const workId=manifest.capabilities?.resolveLink ? contentText(await this.invoke(source,'resolveLink',{id},signal),4096) : id;
     return {source,workId,href:'/work/'+[source,workId].map(encodeURIComponent).join('/')};
   }
-  readingNavigation(source:string,workId:string,chapterId:string,cursor?:string){this.manifest(source);const current=this.db.db.prepare('SELECT sort,chapter_id FROM chapters WHERE source=? AND work_id=? AND chapter_id=?').get(source,workId,chapterId);if(!current)throw fail('NOT_FOUND',404);const offset=cursor===undefined?0:Number(cursor);if(!Number.isSafeInteger(offset)||offset<0||offset>100000)throw fail('BAD_REQUEST',400);const rows=this.db.db.prepare(`SELECT chapter_id,title,node_type FROM chapters WHERE source=? AND work_id=? AND ${listedChapter} AND json_extract(node_metadata_json,'$.postMediaId') IS NULL AND COALESCE(json_extract(node_metadata_json,'$.postText'),0)=0 ORDER BY sort,chapter_id LIMIT 201 OFFSET ?`).all(source,workId,offset),publicRow=(row:Row|undefined)=>row?{chapterId:row.chapter_id,title:row.title,nodeType:row.node_type}:null;return {previous:publicRow(this.db.db.prepare(`SELECT chapter_id,title FROM chapters WHERE source=? AND work_id=? AND ${listedChapter} AND json_extract(node_metadata_json,'$.postMediaId') IS NULL AND COALESCE(json_extract(node_metadata_json,'$.postText'),0)=0 AND (sort<? OR sort=? AND chapter_id<?) ORDER BY sort DESC,chapter_id DESC LIMIT 1`).get(source,workId,current.sort,current.sort,chapterId)),next:publicRow(this.db.db.prepare(`SELECT chapter_id,title FROM chapters WHERE source=? AND work_id=? AND ${listedChapter} AND json_extract(node_metadata_json,'$.postMediaId') IS NULL AND COALESCE(json_extract(node_metadata_json,'$.postText'),0)=0 AND (sort>? OR sort=? AND chapter_id>?) ORDER BY sort,chapter_id LIMIT 1`).get(source,workId,current.sort,current.sort,chapterId)),items:rows.slice(0,200).map(publicRow),page:{nextCursor:rows.length>200?String(offset+200):null}};}
+  readingNavigation(source:string,workId:string,chapterId:string,cursor?:string){
+    this.manifest(source);
+    const current=this.db.db.prepare(`SELECT c.sort,c.node_type,w.media_kind,json_extract(c.node_metadata_json,'$.directoryId') AS parent
+      FROM chapters c JOIN works w USING(source,work_id) WHERE c.source=? AND c.work_id=? AND c.chapter_id=?`).get(source,workId,chapterId);
+    if(!current)throw fail('NOT_FOUND',404);
+    const offset=cursor===undefined?0:Number(cursor);
+    if(!Number.isSafeInteger(offset)||offset<0||offset>100000)throw fail('BAD_REQUEST',400);
+    let scope=`source=? AND work_id=? AND ${listedChapter} AND json_extract(node_metadata_json,'$.postMediaId') IS NULL AND COALESCE(json_extract(node_metadata_json,'$.postText'),0)=0`;
+    const args:string[]=[source,workId];
+    if(current.media_kind==='voice' && (current.node_type==='audio'||current.node_type==='video')){
+      scope+=" AND node_type IN ('audio','video')";
+      if(typeof current.parent==='string' && current.parent.length){scope+=" AND json_extract(node_metadata_json,'$.directoryId')=?";args.push(current.parent);}
+      else {scope+=" AND chapter_id=?";args.push(chapterId);}
+    }
+    const fields='SELECT chapter_id,title,node_type FROM chapters WHERE '+scope;
+    const rows=this.db.db.prepare(fields+' ORDER BY sort,chapter_id LIMIT 201 OFFSET ?').all(...args,offset);
+    const publicRow=(row:Row|undefined)=>row?{chapterId:row.chapter_id,title:row.title,nodeType:row.node_type}:null;
+    const prior=this.db.db.prepare(fields+' AND (sort<? OR sort=? AND chapter_id<?) ORDER BY sort DESC,chapter_id DESC LIMIT 1').get(...args,current.sort,current.sort,chapterId);
+    const following=this.db.db.prepare(fields+' AND (sort>? OR sort=? AND chapter_id>?) ORDER BY sort,chapter_id LIMIT 1').get(...args,current.sort,current.sort,chapterId);
+    return {previous:publicRow(prior),next:publicRow(following),items:rows.slice(0,200).map(publicRow),page:{nextCursor:rows.length>200?String(offset+200):null}};
+  }
   async resolveInput(input:string,source?:string,signal?:AbortSignal){
     contentText(input,4096);const candidates:Row[]=[];const records=this.host.registry.list().filter(r=>r.enabled&&(!source||source===r.source)&&this.db.db.prepare('SELECT enabled FROM source_registry WHERE source=?').get(r.source)?.enabled!==0);
     for(const record of records){const manifest=record.manifest;const ids:string[]=[];for(const pattern of manifest.linkPatterns??[]){const regex=new RegExp(pattern,'g');for(const match of input.matchAll(regex)){if(ids.length>=100)throw fail('PARSE');const id=match[1]??match[0];if(id)ids.push(id);}}
       if(!ids.length&&manifest.idPattern){const match=new RegExp(manifest.idPattern).exec(input.trim());if(match&&match[0]===input.trim())ids.push(match[2]?String(match[1])+'/'+match[2]:match[1]??match[0]);}
       for(let id of new Set(ids)){if(manifest.capabilities?.resolveLink)id=contentText(await this.invoke(record.source,'resolveLink',{id},signal),512);candidates.push({source:record.source,type:'work',workId:id,href:'/work/'+[record.source,id].map(encodeURIComponent).join('/')});}
-      if(!ids.length&&(manifest.capabilities as Record<string,boolean>|undefined)?.resolveContentLink&&/^https:\/\/\S+$/.test(input)){const raw=await this.invoke(record.source,'resolveContentLink',{url:input},signal);if(raw){const result=object(raw);if(result.type==='work'){const id=contentText(result.id,512);candidates.push({source:record.source,type:'work',workId:id,href:'/work/'+[record.source,id].map(encodeURIComponent).join('/')});}else if(result.type==='search'){const url=contentUrl(result.url);candidates.push({source:record.source,type:'search',url,href:'/source/'+encodeURIComponent(record.source)+'?link='+encodeURIComponent(url)});}else if(result.type==='external')candidates.push({source:record.source,type:'external',url:contentUrl(result.url)});}}
+      if(!ids.length&&(manifest.capabilities as Record<string,boolean>|undefined)?.resolveContentLink&&/^https:\/\/\S+$/.test(input)){const raw=await this.invoke(record.source,'resolveContentLink',{url:input},signal);if(raw){const result=object(raw);if(result.type==='work'){const id=contentText(result.id,512);candidates.push({source:record.source,type:'work',workId:id,href:'/work/'+[record.source,id].map(encodeURIComponent).join('/')});}else if(result.type==='search'){const url=contentUrl(result.url);candidates.push({source:record.source,type:'search',url,href:'/source/'+encodeURIComponent(record.source)+'?link='+encodeURIComponent(url)+(result.authorPlaylist===true&&manifest.capabilities?.videos&&manifest.capabilities?.searchLink?'&authorQueue=1':'')});}else if(result.type==='external')candidates.push({source:record.source,type:'external',url:contentUrl(result.url)});}}
     }return {items:candidates};
   }
   async comments(source:string,workId:string,request:Row,sessionId:string,signal?:AbortSignal){const work=this.db.db.prepare('SELECT 1 FROM works WHERE source=? AND work_id=?').get(source,workId)?this.work(source,workId):await this.detail(source,workId,signal);if(work.commentsAvailable===false)throw fail('UNSUPPORTED',422);const raw=await this.invoke(source,'comments',{id:workId,request},signal);return commentPage(raw,(url,key)=>this.authorization(source,'comments:'+JSON.stringify([workId,key]),url,sessionId,undefined,undefined,true));}

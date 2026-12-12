@@ -39,7 +39,7 @@ export function SourceManagement({ source, manifest, enabled }: { source: string
         setDirty(false);
       }
     }
-    if (manifest.account) {
+    if (enabled && manifest.account) {
       const result = await request<Row>(path + '/account', { signal });
       if (!signal?.aborted) {
         setAccount(result.account && typeof result.account === 'object' && !Array.isArray(result.account) ? (result.account as Row) : result);
@@ -48,7 +48,6 @@ export function SourceManagement({ source, manifest, enabled }: { source: string
   };
 
   useEffect(() => {
-    if (!enabled) return;
     const abort = new AbortController();
     void reload(abort.signal).catch((error) => {
       if (!abort.signal.aborted) setNotice(failure(error));
@@ -93,16 +92,16 @@ export function SourceManagement({ source, manifest, enabled }: { source: string
     }
   };
 
-  if (!enabled) return null;
+  // Disabled installed sources keep local settings editable, but must not run account or verification flows.
 
   return (
     <>
-      <SourceLoginControls
+      {enabled ? <SourceLoginControls
         source={source}
         verification
         onCompleted={() => setNotice(t('站点验证已完成，请返回内容页面重试。'))}
-      />
-      {manifest.account ? (
+      /> : null}
+      {enabled && manifest.account ? (
         <section className="settings-panel" aria-label={t('站点账号状态')}>
           <h2>{t('账号状态')}</h2>
           <p role="status">

@@ -10,7 +10,7 @@
 
 - 修改前检查工作区，保留已有改动。迁移应保全账号、站点会话、书库、进度、配置和下载；备份范围以开发说明为准。
 - 站点业务规则放在 `assets/sources/`，通用网络、缓存、图片处理与隔离能力放在框架。保留 TLS 校验、源隔离、跨域重定向限制及 Cookie 分区。
-- 自动诊断只记录[诊断实现](lib/core/diagnostics.dart)允许的字段和文案。仅使用演示数据编写示例。测试、复现脚本、抓包和验证产物使用被 Git 忽略的根目录 `test/`。凭据、会话、备份和原始日志不得进入仓库或发布附件。
+- 自动诊断只记录各端诊断实现（[Android](clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/RuntimeJournal.kt)、[Windows](clients/windows/src/Park.Core/Diagnostics/AppLog.cs)、[Web](clients/web/apps/api/src/diagnostics-log.ts)）允许的字段和文案。仅使用演示数据编写示例。测试、复现脚本、抓包和验证产物使用被 Git 忽略的根目录 `test/`。凭据、会话、备份和原始日志不得进入仓库或发布附件。
 - 修改插件时同步脚本和清单版本，核对共享模板影响的所有插件。界面文案使用目标端的本地化接口并同步八语言键和占位符。站点内容与用户输入保留原文。
 
 ## 文档与验证

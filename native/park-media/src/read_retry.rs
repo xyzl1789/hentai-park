@@ -11,7 +11,7 @@ impl MediaReadRetries {
         error: Error,
         cancel: &CancellationToken,
     ) -> Result<(), Error> {
-        if !matches!(error, Error::Network | Error::Timeout) || self.0 >= 2 {
+        if !matches!(error, Error::Network | Error::Connection | Error::Timeout) || self.0 >= 2 {
             return Err(error);
         }
         self.0 += 1;

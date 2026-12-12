@@ -170,6 +170,62 @@ fn extract_pages(
     Ok((pages, bytes))
 }
 
+/// Repair only absent pages of a registered, completed import of the same archive.
+fn verify_imported_pages(
+    dir: &Path,
+    staged: &Path,
+    count: usize,
+    first: usize,
+    repair: bool,
+    request: &Request,
+) -> Result<()> {
+    if io(dir.canonicalize())? != dir {
+        return Err(StorageError::Conflict);
+    }
+    let mut missing = Vec::new();
+    for index in 0..count {
+        request.check()?;
+        let name = format!("{:04}.img", index + first);
+        let target = dir.join(&name);
+        match fs::symlink_metadata(&target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && repair => {
+                missing.push(name);
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(StorageError::Conflict),
+            Err(_) => return Err(StorageError::IoFailure),
+            Ok(meta) if meta.file_type().is_file() && io(target.canonicalize())? == target => {}
+            Ok(_) => return Err(StorageError::Conflict),
+        }
+        let mut old = Sha256::new();
+        let mut new = Sha256::new();
+        stream(&mut io(File::open(&target))?, &mut old, request)?;
+        stream(&mut io(File::open(staged.join(&name)))?, &mut new, request)?;
+        if old.finalize() != new.finalize() {
+            return Err(StorageError::Conflict);
+        }
+    }
+    // No page is installed before the surviving content and every repair copy are verified.
+    // Use sibling temporaries: a previous Windows library can live on another volume.
+    let mut pending = Vec::new();
+    for name in missing {
+        let mut tmp = io(tempfile::NamedTempFile::new_in(dir))?;
+        stream(&mut io(File::open(staged.join(&name)))?, tmp.as_file_mut(), request)?;
+        io(tmp.as_file().sync_all())?;
+        pending.push((name, tmp.into_temp_path()));
+    }
+    request.check()?;
+    for (name, tmp) in pending {
+        // Never overwrite a file that appeared since validation. Each publication is atomic;
+        // after an interruption, re-import can finish the remaining pages without altering progress.
+        tmp.persist_noclobber(dir.join(name)).map_err(|e| {
+            if e.error.kind() == std::io::ErrorKind::AlreadyExists { StorageError::Conflict }
+            else { StorageError::IoFailure }
+        })?;
+    }
+    Ok(())
+}
+
 fn imported_work(id: &str, title: &str, xml: &str, count: usize, cover: &Path) -> Result<Value> {
     let writer = info_field(xml, "Writer");
     let authors: Vec<_> = writer
@@ -280,24 +336,7 @@ impl ProgressStore {
             if actual != manifest {
                 return Err(StorageError::Conflict);
             }
-            for index in 0..count {
-                let name = format!("{index:04}.img");
-                let mut old = Sha256::new();
-                let mut new = Sha256::new();
-                stream(
-                    &mut io(File::open(crate::offline::asset(&owned, &name)?))?,
-                    &mut old,
-                    &request,
-                )?;
-                stream(
-                    &mut io(File::open(stage.path().join(name)))?,
-                    &mut new,
-                    &request,
-                )?;
-                if old.finalize() != new.finalize() {
-                    return Err(StorageError::Conflict);
-                }
-            }
+            verify_imported_pages(&owned, stage.path(), count, 0, previous.is_some(), &request)?;
             if previous.is_some() {
                 return Ok(id);
             }
@@ -417,19 +456,8 @@ impl ProgressStore {
                 if page["file"] != filename {
                     return Err(StorageError::Conflict);
                 }
-                let stored = crate::offline::asset(&dest.join(&chapter), &filename)?;
-                let mut before = Sha256::new();
-                let mut after = Sha256::new();
-                stream(&mut io(File::open(stored))?, &mut before, &request)?;
-                stream(
-                    &mut io(File::open(files.join(filename)))?,
-                    &mut after,
-                    &request,
-                )?;
-                if before.finalize() != after.finalize() {
-                    return Err(StorageError::Conflict);
-                }
             }
+            verify_imported_pages(&dest.join(&chapter), &files, count, 1, existing.is_some(), &request)?;
             if existing.is_some() {
                 return Ok(id);
             }

@@ -60,6 +60,8 @@ pub struct VideoSource {
     pub(crate) url: Url,
     pub(crate) headers: HeaderMap,
     pub(crate) domains: Vec<String>,
+    pub(crate) origin_domains: Vec<String>,
+    pub(crate) browser_origin: Option<Url>,
     pub(crate) session_scope: bool,
     pub label: String,
     pub(crate) prepared: Option<Arc<PreparedPlaylist>>,
@@ -103,7 +105,8 @@ fn allowed(url: &Url, domains: &[String]) -> bool {
 impl VideoSource {
     pub fn from_plugin(manifest: &Value, value: &Value) -> Result<Self, Error> {
         let grant = &manifest["media"];
-        if grant["mode"] != "native" {
+        let mode = grant["mode"].as_str().ok_or(Error::Unavailable)?;
+        if !matches!(mode, "native" | "browser") {
             return Err(Error::Unavailable);
         }
         let origin = Url::parse(grant["origin"].as_str().ok_or(Error::Unavailable)?)
@@ -123,6 +126,13 @@ impl VideoSource {
             return Err(Error::Unavailable);
         }
         let hls = value["format"] == "hls" || url.path().to_ascii_lowercase().ends_with(".m3u8");
+        if mode == "browser" && !hls {
+            return Err(Error::Unavailable);
+        }
+        let browser_origin = (mode == "browser").then(|| origin.clone());
+        if browser_origin.is_some() && !grant["referrerDomains"].is_null() {
+            return Err(Error::Unavailable);
+        }
         let mut fallback = std::collections::BTreeMap::new();
         if let Some(map) = value["fallbackHosts"].as_object() {
             if map.len() > 64 {
@@ -169,7 +179,8 @@ impl VideoSource {
                     }
                     "accept" | "accept-language" => (),
                     custom
-                        if session_scope
+                        if browser_origin.is_none()
+                            && session_scope
                             && custom.starts_with("x-")
                             && custom.len() <= 62
                             && grant["requestHeaders"][custom]["scope"] == "playback-origin" =>
@@ -217,9 +228,50 @@ impl VideoSource {
             url,
             headers,
             domains: domains_list,
+            origin_domains: document,
+            browser_origin,
             session_scope,
             label,
             preferred: value["preferred"] == true,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn accepts_browser_mode_for_hls_and_rejects_mp4_or_referrer_domains() {
+        let hls_manifest = json!({
+            "domains": ["missav.ai"],
+            "media": {"mode": "browser", "scope": "session", "origin": "https://missav.ai"}
+        });
+        let parsed = VideoSource::from_plugin(
+            &hls_manifest,
+            &json!({"url": "https://surrit.com/abc/playlist.m3u8", "format": "hls", "preferred": true}),
+        )
+        .expect("browser HLS should parse");
+        assert!(parsed.hls);
+        assert!(parsed.session_scope);
+        assert_eq!(parsed.browser_origin.as_ref().map(Url::as_str), Some("https://missav.ai/"));
+        assert_eq!(parsed.origin_domains, vec!["missav.ai".to_owned()]);
+
+        let mp4 = VideoSource::from_plugin(
+            &hls_manifest,
+            &json!({"url": "https://surrit.com/abc/video.mp4", "format": "mp4"}),
+        );
+        assert!(mp4.is_err(), "browser mode must reject MP4");
+
+        let ref_manifest = json!({
+            "domains": ["missav.ai"],
+            "media": {"mode": "browser", "scope": "session", "origin": "https://missav.ai", "referrerDomains": ["ref.example"]}
+        });
+        assert!(VideoSource::from_plugin(
+            &ref_manifest,
+            &json!({"url": "https://surrit.com/abc/playlist.m3u8", "format": "hls"}),
+        )
+        .is_err());
     }
 }

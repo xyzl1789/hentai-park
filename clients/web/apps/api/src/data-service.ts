@@ -775,7 +775,7 @@ export function registerDataRoutes(router: FastifyInstance, options: { db: Datab
     const p = request.params as Row;
     return {
       items: db
-        .prepare('SELECT * FROM novel_notes WHERE source=? AND work_id=? AND chapter_id=? ORDER BY offset')
+        .prepare('SELECT *,end_offset AS endOffset FROM novel_notes WHERE source=? AND work_id=? AND chapter_id=? ORDER BY offset')
         .all(text(p.source), text(p.workId), text(p.chapterId)),
     };
   });
@@ -811,9 +811,21 @@ export function registerDataRoutes(router: FastifyInstance, options: { db: Datab
       db.prepare(
         'INSERT INTO novel_notes(id,source,work_id,chapter_id,offset,end_offset,quote,note,bookmark,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
       ).run(id, text(p.source), text(p.workId), text(p.chapterId), start, end, b.quote, b.note, b.bookmark === true ? 1 : 0, now);
-      return db.prepare('SELECT * FROM novel_notes WHERE id=?').get(id) ?? { id };
+      return db.prepare('SELECT *,end_offset AS endOffset FROM novel_notes WHERE id=?').get(id) ?? { id };
     }),
   );
+  router.patch('/novel-notes/:source/:workId/:chapterId/:id', mutate((request) => {
+    const p = request.params as Row, b = request.body as Row;
+    if (typeof b.note !== 'string' || b.note.length > 4000 || typeof b.version !== 'number' ||
+        !Number.isSafeInteger(b.version) || b.version < 1) throw fail();
+    const identity = [text(p.source), text(p.workId), text(p.chapterId), text(p.id)];
+    const existing = db.prepare('SELECT version FROM novel_notes WHERE source=? AND work_id=? AND chapter_id=? AND id=? AND bookmark=0').get(...identity);
+    if (!existing) throw fail('NOT_FOUND', 404);
+    const changed = db.prepare('UPDATE novel_notes SET note=?,updated_at=?,version=version+1 WHERE source=? AND work_id=? AND chapter_id=? AND id=? AND version=? AND bookmark=0')
+      .run(b.note, new Date().toISOString(), ...identity, b.version);
+    if (!changed.changes) throw fail('CONFLICT', 409);
+    return { note: b.note, version: b.version + 1 };
+  }));
   router.delete(
     '/novel-notes/:id',
     mutate((request) => {

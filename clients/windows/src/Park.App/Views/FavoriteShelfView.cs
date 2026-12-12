@@ -41,6 +41,10 @@ internal sealed class FavoriteShelfView(bool showHistory = false, HistoryDomainS
         var library = AppHost.Instance.Library;
         var heading = ParkKit.SerifHeader(L.Tr(history ? "历史" : "收藏"), 26);
         layout.Children.Add(heading);
+        if (!history) layout.Children.Add(ParkKit.TonalButton(L.Tr("角色卡与世界书"),onClick: () =>
+            window.NavigatePrimary(() => TavernCatalogView.Create(window),true,scroll)));
+        if (!history) layout.Children.Add(ParkKit.TonalButton(L.Tr("播放列表"),onClick: () =>
+            window.NavigatePrimary(() => AuthorPlaylistViews.Shelf(window),true,scroll)));
         var tabs = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         layout.Children.Add(tabs);
         layout.Children.Add(toolbar);

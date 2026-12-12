@@ -52,6 +52,30 @@ public enum DownloadLimit: String, CaseIterable, Sendable {
 }
 
 extension ProgressSession {
+  public func downloadsOnlyOnWiFi() async throws -> Bool {
+    try await preferences(DownloadPreferences.self).downloadWifiOnly ?? false
+  }
+  public func setDownloadsOnlyOnWiFi(_ enabled: Bool) async throws {
+    try await run { store, _ in try store.savePreference(name:"downloadWifiOnly",json:String(enabled)) }
+  }
+  public func enqueueVoiceNode(site:String, work:SiteWork, node:VoiceNode, folder:VoiceFolder? = nil) async throws {
+    let prefs=try await preferences(DownloadPreferences.self)
+    guard prefs.adultConfirmed == true else { throw SiteReadError.malformed }
+    let current:VoiceNode
+    if let folder {
+      guard let owned=folder.entries.first(where:{$0.id==node.id && $0.name==node.name && $0.type==node.type}) else { throw SiteReadError.malformed }
+      current=owned
+    } else { current=node }
+    var obj:[String:Any]=["id":current.id,"name":current.name,"type":current.type]
+    if current.playable {
+      let subtitles=folder?.subtitles(for:current).map(\.id) ?? current.subtitleIds ?? []
+      if !subtitles.isEmpty { obj["subtitleIds"]=subtitles }
+    }
+    let json=String(decoding:try JSONSerialization.data(withJSONObject:obj),as:UTF8.self)
+    let book=DownloadBook(source:site,work:work.id,title:work.title,media:"voice",domain:"voice",cover:nil,singleChapterId:nil)
+    let target=try downloadDirectory(configured:prefs.downloadDirectory)
+    try await run { store,_ in try store.enqueueAttachmentBundle(book:book,node:json,scope:nil,directory:target.path) }
+  }
   public func downloadLimits() async throws -> [DownloadLimit: Int] {
     let settings = try await preferences(DownloadPreferences.self)
     return [

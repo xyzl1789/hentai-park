@@ -25,9 +25,29 @@ fn safe_url(raw: &str) -> Option<Url> {
             !s.is_empty()
                 && !s.starts_with('-')
                 && !s.ends_with('-')
-                && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
         }))
     .then_some(uri)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn allows_underscore_cdn_subdomains_in_online_games() {
+        let nav = GameNavigation::from_plugin(
+            &json!({
+                "kind": "html",
+                "url": "https://milfy_city_v_1_0e.fgn.cdn.serverable.com/index.html",
+            }),
+            "milfy_city",
+        )
+        .expect("underscore subdomain should pass");
+        assert!(nav.document("https://milfy_city_v_1_0e.fgn.cdn.serverable.com/save"));
+        assert!(!nav.document("https://evil.com/index.html"));
+    }
 }
 fn names(value: &Value) -> Result<Vec<String>, Error> {
     if value.is_null() {

@@ -43,6 +43,9 @@
   .desktop-back ~ .back-link { display: none; }
   html .app-shell .desktop-scroll-top { position: fixed; inset: auto 20px 20px auto; z-index: 50; display: inline-flex; cursor: pointer; }
   .desktop-scroll-top:hover { background: var(--desktop-selected); }
+  /* Keep the reading actions clear of the desktop back-to-top button. */
+  .novel-autoscroll-stop { inset-inline-end: 50%; transform: translateX(50%); }
+  [dir="rtl"] .novel-autoscroll-stop { transform: translateX(-50%); }
   [dir='rtl'] .desktop-back svg { transform: rotate(180deg); }
   html .app-shell[data-navigation-collapsed='true'] .sidebar { width: 68px; padding-inline: 8px; }
   html .app-shell[data-navigation-collapsed='true'] .main-column { margin-left: 80px; }

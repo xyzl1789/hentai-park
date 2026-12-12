@@ -113,7 +113,7 @@ internal static class AlbumViews
                     for (var index=0; index<count; index++)
                     {
                         var node = matching[index];
-                        var tile = PreviewTile(record.Manifest, node, row["locked"]?.GetValue<bool>() == true, title, OpenEntry);
+                        var tile = PreviewTile(record.Manifest, node, row["locked"]?.GetValue<bool>() == true, row["coverBlurred"]?.GetValue<bool>()==true||node["coverBlurred"]?.GetValue<bool>()==true, title, OpenEntry);
                         if (index%settings.AlbumColumns==0) grid.RowDefinitions.Add(new RowDefinition { Height=GridLength.Auto });
                         Grid.SetColumn(tile,index%settings.AlbumColumns); Grid.SetRow(tile,index/settings.AlbumColumns); grid.Children.Add(tile);
                     }
@@ -165,7 +165,7 @@ internal static class AlbumViews
         return root;
     }
 
-    private static FrameworkElement PreviewTile(SourceManifest manifest, JsonObject media, bool locked, string title, Action open)
+    private static FrameworkElement PreviewTile(SourceManifest manifest, JsonObject media, bool locked, bool forced, string title, Action open)
     {
         var image = new Image { Height = 170, Stretch = Stretch.UniformToFill };
         var url = media["preview"]?.ToString();
@@ -178,7 +178,7 @@ internal static class AlbumViews
         button.Click += (_, _) => open();
         if (!string.IsNullOrWhiteSpace(url))
         {
-            image.Loaded += async (_, _) => await WorkCardBuilder.LoadCoverIntoImageAsync(manifest, url, image);
+            WorkCardBuilder.BindCover(manifest,url,image,forced:forced);
             return button;
         }
         if (preview is null)
@@ -192,32 +192,9 @@ internal static class AlbumViews
         retry.Visibility = Visibility.Collapsed;
         tile.Children.Add(button);
         tile.Children.Add(retry);
-        CancellationTokenSource? pending = null;
-        async Task Load(bool refresh)
-        {
-            if (pending is not null) return;
-            using var request = new CancellationTokenSource();
-            pending = request;
-            retry.Visibility = Visibility.Collapsed;
-            try
-            {
-                var host = AppHost.Instance;
-                var bytes = await host.Sources.FetchAlbumPreviewAsync(manifest.Key, preview, host.Images, request.Token, refresh);
-                using var stream = new Windows.Storage.Streams.InMemoryRandomAccessStream();
-                await stream.WriteAsync(bytes.AsBuffer());
-                stream.Seek(0);
-                var bitmap = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage();
-                await bitmap.SetSourceAsync(stream);
-                request.Token.ThrowIfCancellationRequested();
-                image.Source = bitmap;
-            }
-            catch (Exception) when (request.IsCancellationRequested) { }
-            catch (Exception) { retry.Visibility = Visibility.Visible; }
-            finally { if (ReferenceEquals(pending, request)) pending = null; }
-        }
-        tile.Loaded += async (_, _) => await Load(false);
-        tile.Unloaded += (_, _) => { pending?.Cancel(); pending = null; };
-        retry.Click += async (_, _) => await Load(true);
+        var load=PrivatePreview.Bind(image,(refresh,ct)=>AppHost.Instance.Sources.FetchAlbumPreviewAsync(manifest.Key,preview,AppHost.Instance.Images,ct,refresh),forced,
+            failed:value=>retry.Visibility=value?Visibility.Visible:Visibility.Collapsed);
+        retry.Click+=(_,_)=>load(true);
         return tile;
     }
 

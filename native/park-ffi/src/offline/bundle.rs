@@ -104,6 +104,14 @@ fn string(path: PathBuf) -> Result<String, StorageError> {
 
 /// 包内清单只能指向该清单的分段或固定的独立音视频轨道。解析与播放共用同一文件白名单。
 pub(crate) fn local_playlist(dir: &Path, name: &str) -> Result<Vec<String>, StorageError> {
+    checked_playlist(dir, name, false)
+}
+
+pub(crate) fn recording_playlist(dir: &Path, volume: u32) -> Result<Vec<String>, StorageError> {
+    checked_playlist(dir, &format!("{volume}.m3u8"), true)
+}
+
+fn checked_playlist(dir: &Path, name: &str, recording: bool) -> Result<Vec<String>, StorageError> {
     let tracks = format!("{name}.part.tracks/");
     let video = format!("{tracks}video.m3u8");
     let audio = format!("{tracks}audio.m3u8");
@@ -127,6 +135,9 @@ pub(crate) fn local_playlist(dir: &Path, name: &str) -> Result<Vec<String>, Stor
             }
             Playlist::Media(list) if list.ended && !list.segments.is_empty() => {
                 let prefix = format!("{current}.part.hls/");
+                // 录制器用固定的 init.mp4 和编号 .m4s；普通下载不接受这类额外文件名。
+                let recorded_fragments = recording && current == name && list.initialization.as_ref()
+                    .is_some_and(|init| init.url.path() == format!("/{prefix}init.mp4"));
                 let mut urls = Vec::new();
                 for seg in list.initialization.into_iter().chain(list.segments) {
                     let file = seg
@@ -139,7 +150,8 @@ pub(crate) fn local_playlist(dir: &Path, name: &str) -> Result<Vec<String>, Stor
                         || file.split_once('.').is_some_and(|(n, ext)| {
                             !n.is_empty()
                                 && n.bytes().all(|c| c.is_ascii_digit())
-                                && matches!(ext, "ts" | "mp4")
+                                && (matches!(ext, "ts" | "mp4") || (recorded_fragments
+                                    && seg.kind == hls::Kind::Fragment && ext == "m4s"))
                         });
                     if !valid || seg.encryption.is_some() {
                         return Err(StorageError::InvalidDownload);

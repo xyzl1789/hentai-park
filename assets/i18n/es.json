@@ -1,4 +1,8 @@
 {
+  "只在隔离环境中运行内置插件的注册代码；不会安装插件或访问备份中的网址。": "Solo se ejecuta el código de registro de los complementos integrados en un entorno aislado. No se instalan complementos ni se abren enlaces de la copia de seguridad.",
+  "检查内置插件": "Comprobar complementos integrados",
+  "声明的域名": "Dominios declarados",
+  "浏览器网络不支持禁用重定向": "Las solicitudes del navegador no permiten desactivar las redirecciones",
   "自定义 User-Agent": "User-Agent personalizado",
   "自定义请求头（JSON 对象）": "Cabeceras de solicitud personalizadas (objeto JSON)",
   "导入本站 Cookie（name=value; …）": "Importar cookies del sitio (name=value; …)",
@@ -1990,6 +1994,7 @@
   "在线浏览": "Explorar en línea",
   "还没有保存世界书。可导入 JSON，或在线浏览后保存到本地。": "No hay libros de mundo guardados. Importa JSON o explora en línea y guarda localmente.",
   "需要相册权限才能保存图片": "Se necesita permiso de fototeca para guardar imágenes",
+  "需要存储权限才能保存视频": "Se necesita permiso de almacenamiento para guardar vídeos",
   "需要通知权限才能发送更新提醒": "Se necesita permiso de notificaciones para enviar avisos de actualización",
   "删除备份？": "¿Eliminar copia de seguridad?",
   "代理地址格式无效，请填写主机:端口": "Formato de proxy no válido. Escribe host:puerto",

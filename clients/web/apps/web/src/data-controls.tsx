@@ -9,6 +9,7 @@ import { t } from './i18n.js';
 import { ImageReaderLayout } from './image-reader-layout.js';
 import { cropComicMargins, restoreImage } from './image-transform.js';
 import { MediaSurface } from './media-surface.js';
+import { usePreferences } from './preferences.js';
 import { openSubscription } from './subscription-navigation.js';
 
 type Row = Record<string, unknown>;
@@ -74,8 +75,11 @@ function Notice({ error, notice }: { error?: string; notice?: string }) {
   return error ? <p role="alert">{error}</p> : notice ? <p role="status">{notice}</p> : null;
 }
 
-function LocalImage({ page, cropMargins = false }: { page: LocalPage; cropMargins?: boolean }) {
+function LocalImage({ page, cropMargins = false, onImageState, onUserRetry }: { page: LocalPage; cropMargins?: boolean;
+  onUserRetry?: (page: LocalPage) => void;
+  onImageState?: (page: LocalPage, image: HTMLImageElement, ready: boolean) => void }) {
   const canvas = useRef<HTMLCanvasElement>(null);
+  const imageRef = useRef<HTMLImageElement>(null);
   const [canvasReady, setCanvasReady] = useState(false);
   const [error, setError] = useState('');
   const needsCanvas = Boolean(page.transform || cropMargins);
@@ -89,8 +93,12 @@ function LocalImage({ page, cropMargins = false }: { page: LocalPage; cropMargin
             className="chip"
             onClick={() => {
               setError('');
-              const image = canvas.current?.parentElement?.querySelector('img');
-              if (image) image.src = page.url;
+              const image = imageRef.current;
+              if (image?.isConnected) {
+                onImageState?.(page, image, false);
+                onUserRetry?.(page);
+                image.src = page.url;
+              }
             }}
           >
             {t('重试图片')}
@@ -107,25 +115,35 @@ function LocalImage({ page, cropMargins = false }: { page: LocalPage; cropMargin
         />
       ) : null}
       <img
+        ref={imageRef}
         src={page.url}
         crossOrigin={needsCanvas ? 'use-credentials' : undefined}
         alt={needsCanvas && canvasReady ? '' : t('离线漫画第') + (page.index + 1) + t('页')}
         hidden={Boolean(page.transform || (cropMargins && canvasReady))}
         loading="lazy"
         style={{ maxWidth: '100%', height: 'auto' }}
-        onLoad={(event) => {
+        onLoad={async (event) => {
+          const image = event.currentTarget;
           try {
+            if (onImageState) await image.decode();
+            if (!image.isConnected) return;
             if (page.transform && canvas.current) {
-              restoreImage(canvas.current, event.currentTarget, page.transform);
+              restoreImage(canvas.current, image, page.transform);
               setCanvasReady(true);
             } else if (cropMargins && canvas.current) {
-              setCanvasReady(cropComicMargins(canvas.current, event.currentTarget));
+              setCanvasReady(cropComicMargins(canvas.current, image));
             }
+            onImageState?.(page, image, true);
           } catch (reason) {
+            if (!image.isConnected) return;
+            onImageState?.(page, image, false);
             setError(message(reason));
           }
         }}
-        onError={() => setError(t('本地图片读取失败，请检查下载文件。'))}
+        onError={event => {
+          onImageState?.(page, event.currentTarget, false);
+          setError(t('本地图片读取失败，请检查下载文件。'));
+        }}
       />
     </div>
   );
@@ -274,16 +292,22 @@ export function OfflinePage({ taskId }: { taskId: string }) {
 }
 
 function OfflineReader({content}: {content: OfflineContent}) {
+  const prefs = usePreferences();
+  const privateMode = prefs.ready ? prefs.settings.incognito === true : undefined;
+  const privacy = useRef(privateMode);
+  privacy.current = privateMode;
+  const privacyGeneration = useRef(0);
   const initial = useRef(content).current;
   const version = useRef(initial.version);
   const queue = useRef(Promise.resolve());
   const lastPage = useRef(initial.pageProgress);
   const lastPosition = useRef(initial.videoPosition);
   const [error,setError] = useState('');
-  const save = useCallback((progress:OfflineProgress) => {
+  const save = useCallback((progress:OfflineProgress, generation?: number) => {
     if (!version.current || sharedStateStore.getSnapshot().incognito) return;
     queue.current = queue.current.then(async () => {
-      if (sharedStateStore.getSnapshot().incognito || (progress.page !== undefined && progress.page === lastPage.current)
+      if ((generation !== undefined && generation !== privacyGeneration.current) || sharedStateStore.getSnapshot().incognito ||
+        (progress.page !== undefined && (privacy.current !== false || progress.page === lastPage.current))
         || (progress.position !== undefined && progress.position === lastPosition.current)) return;
       try {
         const saved = await api.saveHistory(initial.source,initial.workId,initial.chapterId,{...progress,version:version.current});
@@ -303,9 +327,99 @@ function OfflineReader({content}: {content: OfflineContent}) {
     });
   },[initial]);
   const mediaProgress = useCallback(({position,duration}:ProgressState) => save({position,duration}),[save]);
+  const decoded = useRef(new Map<number, {url: string; image: HTMLImageElement}>());
+  const pendingPage = useRef<{page: LocalPage; generation: number} | null>(null);
+  const selectedPage = useRef(initial.pages.find(page => page.index === initial.pageProgress) ?? initial.pages[0]);
+  // This page is only a UI hint; it never enters the write queue without another user action.
+  const needsChoice = useRef<LocalPage | null>(null);
+  const [choice, setChoice] = useState<'waiting' | 'confirm'>();
+  const readyPage = useCallback((page: LocalPage) => {
+    const current = selectedPage.current;
+    const entry = decoded.current.get(page.index);
+    return current?.index === page.index && current.url === page.url && entry?.url === page.url &&
+      entry.image.isConnected && entry.image.complete && entry.image.naturalWidth > 0;
+  }, []);
+  const refreshChoice = useCallback(() => {
+    const page = needsChoice.current;
+    if (privacy.current === true || sharedStateStore.getSnapshot().incognito === true) needsChoice.current = null;
+    setChoice(!needsChoice.current || !page ? undefined : privacy.current !== false ? 'waiting' :
+      readyPage(page) ? 'confirm' : undefined);
+  }, [readyPage]);
+  // A user retry may start a new intent after settings resynchronized. A background load never does.
+  const userRetry = (page: LocalPage) => {
+    const selected = selectedPage.current;
+    if (!selected || selected.index !== page.index || selected.url !== page.url ||
+        privacy.current !== false || sharedStateStore.getSnapshot().incognito === true) return;
+    needsChoice.current = null;
+    setChoice(undefined);
+    pendingPage.current = {page, generation: privacyGeneration.current};
+  };
+  const invalidatePending = useCallback(() => {
+    if (pendingPage.current) needsChoice.current = pendingPage.current.page;
+    privacyGeneration.current++;
+    pendingPage.current = null;
+    refreshChoice();
+  }, [refreshChoice]);
+  const saveDecodedPage = useCallback(() => {
+    if (privacy.current === true || sharedStateStore.getSnapshot().incognito === true) {
+      invalidatePending();
+      return;
+    }
+    refreshChoice();
+    if (privacy.current !== false) return;
+    const pending = pendingPage.current;
+    if (!pending || pending.generation !== privacyGeneration.current) return;
+    const page = pending.page;
+    if (!readyPage(page)) return;
+    pendingPage.current = null;
+    save({page: page.index, pageCount: Math.max(page.index + 1, content.totalCount ?? content.pages.length)}, pending.generation);
+  }, [save, invalidatePending, readyPage, refreshChoice, content.totalCount, content.pages.length]);
+  const confirmCurrentPage = () => {
+    const page = needsChoice.current;
+    if (!page || privacy.current !== false || sharedStateStore.getSnapshot().incognito === true || !readyPage(page)) return;
+    userRetry(page);
+    saveDecodedPage();
+  };
+  useEffect(() => {
+    // Remote settings updates can be coalesced: never revive the old selection after private -> normal.
+    const onInvalidate = (event: Event) => {
+      const detail = (event as CustomEvent<{path?: string; keys?: string[]; eventTypes?: string[]}>).detail;
+      if (detail?.eventTypes?.some(type => type === 'account.updated' || type === 'sync.required') ||
+          (detail?.path === '/api/v1/settings' && detail.keys?.includes('incognito'))) invalidatePending();
+    };
+    window.addEventListener('hp:server-update', onInvalidate);
+    window.addEventListener('hp:committed', onInvalidate);
+    return () => {
+      privacyGeneration.current++;
+      pendingPage.current = null;
+      needsChoice.current = null;
+      window.removeEventListener('hp:server-update', onInvalidate);
+      window.removeEventListener('hp:committed', onInvalidate);
+    };
+  }, [invalidatePending]);
+  useEffect(() => {
+    saveDecodedPage();
+    const unsubscribe = sharedStateStore.subscribe(saveDecodedPage);
+    return () => { unsubscribe(); };
+  }, [privateMode, saveDecodedPage]);
+  // A fetched neighbour is not a read page. A page change may also precede its own decode.
+  const imageState = (page: LocalPage, image: HTMLImageElement, ready: boolean) => {
+    if (!image.isConnected) return;
+    if (ready) {
+      decoded.current.set(page.index, {url: page.url, image});
+      saveDecodedPage();
+    } else if (decoded.current.get(page.index)?.image === image) {
+      decoded.current.delete(page.index);
+      refreshChoice();
+    }
+  };
   const firstPage = Math.max(0,content.pages.findIndex(page => page.index === initial.pageProgress));
   return <>
           <Notice error={error} />
+          {choice && privateMode !== true && sharedStateStore.getSnapshot().incognito !== true ? <p role="status" className="action-row offline-progress-choice">
+            {t('进度尚未保存')}
+            {choice === 'confirm' ? <button type="button" className="chip" onClick={confirmCurrentPage}>{t('保存')}</button> : null}
+          </p> : null}
           {content.previewOnly ? <p role="status">{t('仅原站公开预览')}</p> : null}
           {content.blocks ? (
             <article className="article-reader">
@@ -340,11 +454,16 @@ function OfflineReader({content}: {content: OfflineContent}) {
                 pageTransform={index => content.pages[index]?.transform}
                 pageNumber={index => content.pages[index]!.index}
                 onPageChange={index => {
-                  const page = content.pages[index]!.index;
-                  save({page, pageCount:Math.max(page+1,content.totalCount ?? content.pages.length)});
+                  const page = content.pages[index]!;
+                  selectedPage.current = page;
+                  const privateNow = privacy.current === true || sharedStateStore.getSnapshot().incognito === true;
+                  needsChoice.current = !privateNow && privacy.current === undefined ? page : null;
+                  pendingPage.current = !privateNow && privacy.current === false
+                    ? {page, generation: privacyGeneration.current} : null;
+                  saveDecodedPage();
                 }}
                 renderPage={(index, _active, cropMargins) => (
-                  <LocalImage page={content.pages[index]!} cropMargins={cropMargins} />
+                  <LocalImage key={content.pages[index]!.url} page={content.pages[index]!} cropMargins={cropMargins} onImageState={imageState} onUserRetry={userRetry} />
                 )}
               />
             </div>

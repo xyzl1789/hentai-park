@@ -1,6 +1,7 @@
 use crate::{BrowserTransport, Error, Invocation, NativeHost, SourceRuntime};
 mod install;
 mod settings;
+mod warm;
 pub use install::{release, PluginPreview};
 use park_net::{Sessions, Transport};
 use serde::Deserialize;
@@ -37,6 +38,8 @@ pub struct SourceCatalog {
     transport: Arc<Transport>,
     browser: Option<Arc<dyn BrowserTransport>>,
     writers: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    manifests: Mutex<HashMap<(String, String), Value>>,
+    warm: warm::WarmPool,
 }
 fn read_script(root: &Path, key: &str, digest: &str) -> Result<String, Error> {
     if !crate::source_key(key) {
@@ -92,6 +95,8 @@ impl SourceCatalog {
             transport,
             browser: None,
             writers: Mutex::default(),
+            manifests: Mutex::default(),
+            warm: warm::WarmPool::default(),
         }
     }
     pub fn new_with_browser(
@@ -108,7 +113,38 @@ impl SourceCatalog {
             transport,
             browser: Some(browser),
             writers: Mutex::default(),
+            manifests: Mutex::default(),
+            warm: warm::WarmPool::default(),
         }
+    }
+    fn inspect_script_cached(&self, key: &str, script: &str, call: Invocation) -> Result<(Value, String), Error> {
+        let trimmed = script.trim_start_matches('\u{feff}');
+        let digest = format!("{:x}", Sha256::digest(trimmed.as_bytes()));
+        let cache_key = (key.to_owned(), digest.clone());
+        if let Ok(guard) = self.manifests.lock() {
+            if let Some(cached) = guard.get(&cache_key) {
+                return Ok((cached.clone(), digest));
+            }
+        }
+        let manifest = SourceRuntime::inspect(key, trimmed, &self.polyfills, call)?;
+        if let Ok(mut guard) = self.manifests.lock() {
+            if guard.len() >= 256 {
+                guard.clear();
+            }
+            guard.insert(cache_key, manifest.clone());
+        }
+        Ok((manifest, digest))
+    }
+    pub fn source_user_agent(&self, key: &str) -> Result<Option<String>, Error> {
+        if !crate::source_key(key) {
+            return Err(Error::Config);
+        }
+        let state = crate::SourceState::open(&self.root, key)?;
+        Ok(state.snapshot()["settings"]["siteUserAgent"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned))
     }
     fn registered(&self) -> Result<Vec<Installed>, Error> {
         let raw = match fs::read(self.root.join("sources.json")) {
@@ -131,14 +167,16 @@ impl SourceCatalog {
     pub fn management_manifest(&self, key: &str, call: Invocation) -> Result<Value, Error> {
         let _gate = self.lock(false, &call)?;
         let entry = self.registered()?.into_iter().find(|s| s.key == key).ok_or(Error::Config)?;
-        installed_manifest(&self.root, key, &entry.sha256, &self.polyfills, call)
+        let script = read_script(&self.root, key, &entry.sha256)?;
+        Ok(self.inspect_script_cached(key, &script, call)?.0)
     }
     pub fn library_source_kinds(&self, keys: &[String], call: Invocation) -> Result<HashMap<String, String>, Error> {
         let _gate = self.lock(false, &call)?;
         let wanted: std::collections::HashSet<_> = keys.iter().collect();
         let mut kinds = HashMap::new();
         for entry in self.registered()?.into_iter().filter(|entry| wanted.contains(&entry.key)) {
-            let manifest = installed_manifest(&self.root, &entry.key, &entry.sha256, &self.polyfills, call.clone())?;
+            let script = read_script(&self.root, &entry.key, &entry.sha256)?;
+            let (manifest, _) = self.inspect_script_cached(&entry.key, &script, call.clone())?;
             if let Some(kind) = manifest["type"].as_str() {
                 kinds.insert(entry.key, kind.to_owned());
             }
@@ -148,15 +186,14 @@ impl SourceCatalog {
     pub fn manifest(&self,key:&str,call:Invocation)->Result<Value,Error>{
         let _gate=self.lock(false,&call)?;
         let source=self.installed()?.into_iter().find(|s|s.key==key).ok_or(Error::Config)?;
-        installed_manifest(&self.root,key,&source.sha256,&self.polyfills,call)
+        let script = read_script(&self.root, key, &source.sha256)?;
+        Ok(self.inspect_script_cached(key, &script, call)?.0)
     }
     pub fn manifest_with_digest(&self, key: &str, call: Invocation) -> Result<(Value, String), Error> {
         let _gate = self.lock(false, &call)?;
         let entry = self.installed()?.into_iter().find(|r| r.key == key).ok_or(Error::Config)?;
         let bytes = read_script(&self.root, key, &entry.sha256)?;
-        let digest = format!("{:x}", Sha256::digest(bytes.as_bytes()));
-        let manifest = SourceRuntime::inspect(key, bytes.trim_start_matches('\u{feff}'), &self.polyfills, call)?;
-        Ok((manifest, digest))
+        self.inspect_script_cached(key, &bytes, call)
     }
     pub fn invoke(
         &self,
@@ -228,8 +265,9 @@ impl SourceCatalog {
             .find(|s| s.key == key)
             .ok_or(Error::Config)?;
         let bytes = read_script(&self.root, key, &source.sha256)?;
+        let (manifest, sha_digest) = self.inspect_script_cached(key, &bytes, call.clone())?;
         let digest = if source.sha256.is_empty() {
-            format!("{:x}", Sha256::digest(bytes.as_bytes()))
+            sha_digest
         } else {
             source.sha256.clone()
         };
@@ -237,7 +275,6 @@ impl SourceCatalog {
             return Err(Error::Config);
         }
         let script = bytes.trim_start_matches('\u{feff}');
-        let manifest = SourceRuntime::inspect(key, script, &self.polyfills, call.clone())?;
         if method == "account.enableManaged" {
             let enabled = managed.ok_or(Error::Unsupported)?;
             if manifest["account"]["managedAccount"] != true {
@@ -248,52 +285,39 @@ impl SourceCatalog {
                 return Err(Error::Config);
             }
             state.set_option("managedAccount", enabled.into(), &call)?;
+            self.warm.invalidate(key);
             if !enabled {
                 return Ok((manifest, serde_json::json!({"ok":true,"value":null}), digest));
             }
         }
-        let domains = manifest["domains"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
-        let host = Rc::new(NativeHost::registered_with_browser(
-            &self.root,
-            key,
-            domains,
-            manifest["chat"]["domains"].clone(),
-            &self.sessions,
-            self.transport.clone(),
-            source
-                .install_generation
-                .as_deref()
-                .or(Some(source.sha256.as_str())),
-            self.browser.clone(),
-        )?);
-        let mut engine = SourceRuntime::open(
-            key,
-            script,
-            &self.polyfills,
-            &host.snapshot(),
-            host.clone(),
-            call.clone(),
-            false,
-        )?;
-        let result = if manifest["account"]["required"] == true && !method.starts_with("account.") {
-            let status = engine.invoke("account.status", &[], call.clone())?;
-            if status["ok"] != true {
-                status
-            } else if status["value"]["loggedIn"] != true {
-                serde_json::json!({"ok":false,"error":{"code":"LOGIN_REQUIRED"}})
-            } else {
-                engine.invoke(method, args, call.clone())?
-            }
-        } else {
-            engine.invoke(method, args, call.clone())?
+        let domains = park_storage::cookies::declared_domains(&manifest);
+        let generation = source
+            .install_generation
+            .clone()
+            .or_else(|| Some(source.sha256.clone()));
+        let spec = warm::WarmSpec {
+            digest: digest.clone(),
+            generation: generation.clone(),
+            has_browser: self.browser.is_some(),
         };
-        engine.close(call.clone())?;
+        let open = warm::OpenSpec {
+            root: self.root.clone(),
+            key: key.to_owned(),
+            domains,
+            chat_domains: manifest["chat"]["domains"].clone(),
+            confirmation: manifest["network"]["confirmation"].clone(),
+            sessions: self.sessions.clone(),
+            transport: self.transport.clone(),
+            generation,
+            browser: self.browser.clone(),
+            polyfills: self.polyfills.clone(),
+            script: script.to_owned(),
+        };
+        let require_account =
+            manifest["account"]["required"] == true && !method.starts_with("account.");
+        let result = self
+            .warm
+            .invoke(spec, &open, method, args, require_account, &call)?;
         if result["ok"] == true {
             let partition = || self.sessions.partition(key, park_net::Purpose::Source);
             match method {
@@ -305,12 +329,101 @@ impl SourceCatalog {
                             state.set_option("managedAccount", false.into(), &call)?;
                         }
                     }
+                    self.warm.invalidate(key);
                 }
-                "account.enableManaged" => partition()?.invalidate()?,
-                "account.login" => partition()?.invalidate()?,
+                "account.enableManaged" | "account.login" => {
+                    partition()?.invalidate()?;
+                    self.warm.invalidate(key);
+                }
                 _ => {}
             }
         }
         Ok((manifest, result, digest))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reuses_warm_runtime_for_in_memory_session_and_invalidates_on_option_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let park_root = dir.path().join("park");
+        fs::create_dir_all(park_root.join("sources")).unwrap();
+        let script = r#"Park.register({
+            key: 'warmtest', name: 'Warm Test', version: '0.0.1',
+            homepage: 'https://example.com/', domains: ['example.com'],
+            settings: [{ key: 'mode', label: 'Mode', type: 'text', default: 'a' }],
+            feeds: [{ key: 'f', label: 'F' }],
+            sessions: new Map(),
+            async feed(_, req) {
+                if (req && req.token) {
+                    const hit = this.sessions.get(req.token);
+                    if (!hit) throw Park.error('CONFIG', 'session lost');
+                    return { items: [{ id: hit, title: hit }], page: 2, hasNext: false };
+                }
+                this.sessions.set('tok1', 'kept:' + (this.config.mode || 'none'));
+                return { items: [{ id: '1', title: 'first' }], page: 1, hasNext: true, next: { token: 'tok1' } };
+            }
+        });"#;
+        let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
+        fs::write(park_root.join("sources/warmtest.js"), script).unwrap();
+        fs::write(
+            park_root.join("sources.json"),
+            serde_json::json!({"sources":[{"key":"warmtest","order":0,"enabled":true,"sha256":digest}]}).to_string(),
+        )
+        .unwrap();
+
+        let polyfills = fs::read_to_string("../../clients/web/assets/runtime/polyfills.js")
+            .expect("polyfills.js");
+        let sessions = Arc::new(Sessions::new(&park_root));
+        let transport = Arc::new(Transport::new(None, Transport::public_roots()).unwrap());
+        let catalog = SourceCatalog::new(&park_root, polyfills, sessions, transport);
+        let call = || Invocation::new(Duration::from_secs(10));
+
+        let (_, r1) = catalog
+            .invoke("warmtest", "feed", &[serde_json::json!("f"), serde_json::json!({})], call())
+            .unwrap();
+        assert_eq!(r1["ok"], true, "feed1 failed: {r1}");
+
+        let (_, r2) = catalog
+            .invoke(
+                "warmtest",
+                "feed",
+                &[serde_json::json!("f"), serde_json::json!({"token":"tok1"})],
+                call(),
+            )
+            .unwrap();
+        assert_eq!(r2["ok"], true, "warm feed2 failed: {r2}");
+        assert_eq!(r2["value"]["items"][0]["id"], "kept:a");
+
+        catalog
+            .source_options("warmtest", Some(("mode", Value::String("b".into()))), false, call())
+            .unwrap();
+        let (_, r3) = catalog
+            .invoke(
+                "warmtest",
+                "feed",
+                &[serde_json::json!("f"), serde_json::json!({"token":"tok1"})],
+                call(),
+            )
+            .unwrap();
+        assert_eq!(r3["ok"], false);
+        assert_eq!(r3["error"]["code"], "CONFIG");
+
+        let (_, r4) = catalog
+            .invoke("warmtest", "feed", &[serde_json::json!("f"), serde_json::json!({})], call())
+            .unwrap();
+        assert_eq!(r4["ok"], true);
+        let (_, r5) = catalog
+            .invoke(
+                "warmtest",
+                "feed",
+                &[serde_json::json!("f"), serde_json::json!({"token":"tok1"})],
+                call(),
+            )
+            .unwrap();
+        assert_eq!(r5["value"]["items"][0]["id"], "kept:b");
     }
 }

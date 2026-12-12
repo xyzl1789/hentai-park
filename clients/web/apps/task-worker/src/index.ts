@@ -518,6 +518,11 @@ export class SourceHostDownloadAdapter implements DownloadTaskAdapter {
         const taskId = runtimeText(task.task_id, 'taskId', 4096);
         // Resume only an unchanged complete plan. This checks plan identity and local
         // integrity; it does not claim remote URLs are immutable snapshots.
+        const directFormats = new Set(['mp4','webm','mkv','mov','mp3','m4a','aac','wav','flac','ogg','opus']);
+        for (const entry of entries) {
+            if ((entry.kind === 'video' || entry.kind === 'audio') && entry.format && !directFormats.has(entry.format.toLowerCase()))
+                throw permanent('UNSUPPORTED');
+        }
         const stablePlan=entries.every(entry=>entry.data!==undefined||entry.url.length>0||entry.identity!==undefined);
         const planContext=await host.subscriptionContext?.();let planFingerprint=createHash('sha256').update(JSON.stringify([host.artifact??null,planContext??null,source,workId,chapterId,variant,entries.map(entry=>({identity:entry.identity,url:entry.url,kind:entry.kind,format:entry.format,transform:entry.transform,blockIndex:entry.blockIndex,previewOnly:entry.previewOnly,data:entry.data?createHash('sha256').update(entry.data).digest('hex'):undefined}))])).digest('hex');
         const checkpointRow=db.prepare('SELECT checkpoint_json FROM restore_checkpoints WHERE task_id=?').get(taskId);const checkpoint=checkpointRow?JSON.parse(String(checkpointRow.checkpoint_json)):undefined;
@@ -578,7 +583,14 @@ export class SourceHostDownloadAdapter implements DownloadTaskAdapter {
                     response = new Response(Buffer.concat([decipher.update(cipher), decipher.final()]));
                 }
                 else if(entry.kind==='segment')response=new Response(unwrapHlsResource(await limitedBody(response,32*1024*1024,transferSignal,receive),32*1024*1024) as BodyInit);
-                if (response.status !== 200 || !response.body) {
+                let wholeRange: number | undefined;
+                if (response.status === 206 && (entry.kind === 'video' || entry.kind === 'audio')) {
+                    const range = /^bytes 0-(\d+)\/(\d+)$/.exec(response.headers.get('content-range') ?? '');
+                    const total = range ? Number(range[2]) : 0;
+                    if (range && Number.isSafeInteger(total) && total > 0 && Number(range[1]) === total-1 &&
+                        (response.headers.get('content-encoding') ?? 'identity').toLowerCase() === 'identity') wholeRange = total;
+                }
+                if ((response.status !== 200 && wholeRange === undefined) || !response.body) {
                     await response.body?.cancel();
                     throw response.status === 401 ? permanent('LOGIN_REQUIRED') : retryable(`MEDIA_HTTP_${response.status}`);
                 }
@@ -589,7 +601,7 @@ export class SourceHostDownloadAdapter implements DownloadTaskAdapter {
                 }
                 const max = entry.kind === 'image' ? 20 * 1024 * 1024 : entry.kind === 'segment' ? 32 * 1024 * 1024 : this.options!.maxFileBytes ?? 512 * 1024 * 1024;
                 const expected = response.headers.get('content-length');
-                if (expected !== null && (!/^\d+$/.test(expected) || Number(expected) > max)) {
+                if ((wholeRange !== undefined && wholeRange > max) || expected !== null && (!/^\d+$/.test(expected) || Number(expected) > max)) {
                     await response.body.cancel();
                     throw permanent('MEDIA_TOO_LARGE');
                 }
@@ -634,7 +646,7 @@ export class SourceHostDownloadAdapter implements DownloadTaskAdapter {
                     await file.close();
                 }
                 aborted(transferSignal);
-                if (!size || entry.kind !== 'image' && expected !== null && Number(expected) !== size)
+                if (!size || (wholeRange !== undefined && size !== wholeRange) || entry.kind !== 'image' && expected !== null && Number(expected) !== size)
                     throw retryable('MEDIA_TRUNCATED');
                 context.assertLease();
                 aborted(context.signal);

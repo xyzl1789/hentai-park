@@ -445,6 +445,9 @@ page_history: "INSERT INTO history(source,work_id,time,chapter_id,chapter_title,
 set_position: "INSERT INTO chapters(source,work_id,chapter_id,title,position,duration,position_updated_at,read,date_read) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,CASE WHEN ?8 THEN ?7 END)
             ON CONFLICT(source,work_id,chapter_id) DO UPDATE SET position=excluded.position,duration=CASE WHEN excluded.duration>0 THEN excluded.duration ELSE chapters.duration END,
             position_updated_at=excluded.position_updated_at,read=chapters.read OR excluded.read,date_read=COALESCE(chapters.date_read,excluded.date_read)",
+// 详情可能先创建只有访问时间的行；首次播放器检查点可补齐它，但不倒退访问排序或覆盖较新的实际进度。
 position_history: "INSERT INTO history(source,work_id,time,chapter_id,chapter_title,position) VALUES(?1,?2,?3,?4,?5,?6)
-            ON CONFLICT(source,work_id) DO UPDATE SET time=excluded.time,chapter_id=excluded.chapter_id,chapter_title=excluded.chapter_title,position=excluded.position,page=0,page_count=0 WHERE excluded.time>=history.time",
+            ON CONFLICT(source,work_id) DO UPDATE SET time=MAX(history.time,excluded.time),chapter_id=excluded.chapter_id,chapter_title=excluded.chapter_title,position=excluded.position,page=0,page_count=0
+            WHERE excluded.time>=history.time OR (history.chapter_id IS NULL AND history.chapter_title IS NULL
+              AND history.page=0 AND history.page_count=0 AND history.position IS NULL)",
 };

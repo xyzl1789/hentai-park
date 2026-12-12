@@ -64,13 +64,13 @@ public static class WorkCardBuilder
         var img = new Image
         {
             Stretch = Stretch.Uniform,
-            Opacity = (AppSettings.Instance.BlurCovers || item.CoverBlurred) ? 0.18 : 1.0,
+
         };
         coverHost.Children.Add(img);
 
         if (!string.IsNullOrEmpty(item.Cover))
         {
-            _ = LoadCoverIntoImageAsync(srcManifest, item.Cover, img, placeholderIcon);
+            BindCover(srcManifest,item.Cover,img,placeholderIcon,item.CoverBlurred);
         }
 
         // Single badge layer on cover per ANDROID.md / WINDOWS.md (omitted on live cards)
@@ -177,12 +177,12 @@ public static class WorkCardBuilder
             var img = new Image
             {
                 Stretch = Stretch.Uniform,
-                Opacity = (AppSettings.Instance.BlurCovers || item.CoverBlurred) ? 0.18 : 1.0,
+
             };
             thumbBox.Children.Add(icon);
             thumbBox.Children.Add(img);
             if (!string.IsNullOrEmpty(item.Cover))
-                _ = LoadCoverIntoImageAsync(srcManifest, item.Cover, img, icon);
+                BindCover(srcManifest,item.Cover,img,icon,item.CoverBlurred);
 
             Grid.SetColumn(thumbBox, 0);
             grid.Children.Add(thumbBox);
@@ -293,6 +293,9 @@ public static class WorkCardBuilder
             // Keep clean semantic icon placeholder on failure
         }
     }
+
+    internal static void BindCover(SourceManifest? source,string url,Image target,UIElement? placeholder=null,bool forced=false) =>
+        PrivatePreview.Bind(target,(_,ct)=>AppHost.Instance.Images.FetchImageBytesAsync(source,url,ct:ct),forced,placeholder);
 
     private static MenuFlyout BuildContextMenu(Button anchor, WorkItem item, WorkNavigationCallbacks callbacks)
     {

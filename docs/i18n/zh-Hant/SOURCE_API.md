@@ -12,8 +12,8 @@ HentaiPark 的每個站點都是一個獨立的 JavaScript 外掛。應用在執
 
 ### 執行環境
 
-- 外掛執行在應用內的無介面 WebView 中，有完整的現代 JS 與 `DOMParser`。原生層提供加解密、Cookie 和原生 HTTP；原生 HTTP 沒有 CORS 限制，瀏覽器網路和媒體請求遵循下文各自的規則。
-- 每個外掛第一次被使用時才啟動自己的執行時，空閒約 5 分鐘或同時執行超過 6 個時回收。manifest 按「指令碼 SHA-256 + 執行時版本」快取，應用啟動時不執行外掛。不要依賴「應用一啟動外掛就在執行」。
+- 外掛執行在應用內獨立的 JS 引擎中（Android、Apple 為核心內嵌的 QuickJS，Web 為服務端子程序中的 QuickJS，Windows 為無介面 WebView2），有完整的現代 JS 與 `DOMParser`。原生層提供加解密、Cookie 和原生 HTTP；原生 HTTP 沒有 CORS 限制，瀏覽器網路和媒體請求遵循下文各自的規則。
+- 宿主按需啟動或回收執行環境。外掛不能假設應用程式啟動時已執行指令碼，也不能依賴全域變數在多次呼叫之間保留。
 - 同一份執行時（[`assets/runtime/park_runtime.js`](../../../assets/runtime/park_runtime.js)）也能在 Node 中執行，開發時可以直接對真實站點做冒煙測試。Node 宿主只用於開發，不是不受信任指令碼的安全沙箱。
 
 ### 最小外掛
@@ -163,6 +163,8 @@ return { browser: {
 
 站點設定中的 `siteUserAgent`、`siteRequestHeaders` 和 `siteCookieImport` 由用戶端保留。外掛無需宣告這些欄位，也無法透過 `this.config` 讀取它們。
 
+Android 瀏覽器請求會套用支援的站點自訂請求標頭，並拒絕自動重新導向，避免標頭洩漏至其他來源。瀏覽器禁止腳本設定的標頭會產生設定錯誤。站點視窗只在首次導覽附加這些標頭，帶有自訂標頭的跨主機重新導向會遭到阻擋。
+
 `feeds[].options`、`searchFilters`、`settings` 使用同一種格式：
 
 ```js
@@ -257,7 +259,7 @@ media: { mode: 'native', scope: 'session', origin: 'https://example.com' },
 
 ### 隔離與安全
 
-- 每個外掛執行在**獨立的** JS 環境（各自一個無介面 WebView）中，彼此看不到全域性物件；原生橋只認呼叫來自哪個環境，外掛無法冒充其他外掛。
+- 每個外掛執行在**獨立的** JS 環境（Android、Apple、Web 各自一個 QuickJS 引擎，Windows 各自一個無介面 WebView2）中，彼此看不到全域性物件；原生橋只認呼叫來自哪個環境，外掛無法冒充其他外掛。
 - 每個外掛有**獨立的 Cookie 罐**：請求只會帶上、也只會儲存到自己的 Cookie。
 - Secure Cookie 不隨 HTTP 請求傳送。驗證頁開啟與瀏覽器 Cookie 匯入都按已安裝外掛的 `domains` 校驗，匯入保留可獲取的安全屬性與有效期。清除站點 Cookie 或解除安裝時，同時關閉對應瀏覽器會話並清理該站點的瀏覽器 Cookie；瀏覽器的站點 Cookie 由系統共享，因此宣告同一站點的外掛會受該站點清理的影響。
 - `domains` 宣告外掛所屬站點（可註冊域名，自動包含子域）。只有這些站點的 Cookie 會同步到內建瀏覽器（Cloudflare 驗證與網頁登入共用），瀏覽器模式的 `network.origin` 也必須屬於它們。省略時從 `homepage`、`network.origin`、`account.cookieUrl/loginUrl` 推導。
@@ -434,6 +436,8 @@ async textChapter(id, chapterId) {
 ### 線上遊戲: `onlineGame`
 
 線上遊戲外掛宣告 `type: 'game', category: 'onlineGame'`，作品填寫 `mediaKind: 'game'`。使用者開始遊玩時，`onlineGame(workId)` 回傳 `{kind: 'html', url, storageId?}`；Flash 回傳 `{kind: 'flash', url, player, storageId?}`，`url` 是 SWF，`player` 是同主機的 Ruffle 腳本。網址須為不含憑證、使用 443 埠的 HTTPS。`storageId` 是站點內穩定的作品識別碼；省略時使用 workId，不得包含憑證。
+
+Web 可透過選填的 `resourceDomains` 宣告最多 32 個遊戲子資源網域。此清單僅授權載入資源，主頁面與 iframe 繼續使用既有的導覽權限。
 
 
 ### 遊戲：`gameResources` / `resolveGameResource`

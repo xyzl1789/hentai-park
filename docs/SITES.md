@@ -35,8 +35,10 @@
 | 创作社区 | Pixiv · 红迪 · 推特（X） · myfans.jp · pixivFANBOX · 电报 |
 | 小说 | 禁忌书屋 · 色文网 · CA情色小说 · 69成人小说网 · Literotica · Lush Stories · StoriesOnline |
 | 酒馆 | Chub AI · Character Tavern · RisuRealm |
-| 游戏资源 | 鲲 Galgame · GalgameX · 次元茶馆 |
+| 游戏资源 | 鲲 Galgame · GalgameX · 次元茶馆 · 睡时游戏站 |
 | 在线游戏 | itch.io · Gamcore |
+
+睡时游戏站支持站长推荐、资源更新、标签筛选和游戏搜索。资源入口会交给原站下载页，数学验证与 Turnstile（如启用）由用户自行完成；应用不解析或保存临时下载直链。
 
 Android 上，从 Pornhub 视频详情点作者可浏览完整视频列表。「播放全部」收齐分页后按原站顺序播放。应用会在本机保存列表和进度，可从作者页或书架继续。
 

@@ -15,7 +15,7 @@
   delete globalThis.parkMonotonic;
   async function bridge(operation, args) {
     const result = JSON.parse(dispatch(operation, JSON.stringify(args)));
-    if (!result.ok) throw Object.assign(new Error(result.code), {code: result.code});
+    if (!result.ok) throw Object.assign(new Error(result.code), {code: result.code, diagnostics: result.diagnostics});
     return result.value;
   }
   globalThis.Park = {__native: {

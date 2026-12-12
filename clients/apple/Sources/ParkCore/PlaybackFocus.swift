@@ -8,6 +8,10 @@ import Foundation
   func interrupt()
 }
 
+public extension Notification.Name {
+  static let parkPlaybackFocusClaimed = Notification.Name("park.playback.focus.claimed")
+}
+
 @MainActor public final class PlaybackFocus {
   public static let shared = PlaybackFocus()
   private weak var owner: (any PlaybackOwner)?
@@ -28,6 +32,7 @@ import Foundation
         throw error
       }
     #endif
+    if owner === next { NotificationCenter.default.post(name:.parkPlaybackFocusClaimed,object:next) }
   }
 
   public func release(_ current: any PlaybackOwner) {

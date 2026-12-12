@@ -105,6 +105,7 @@ internal fun StoragePage(store: ProgressStore, prefs: ReaderPreferences, changed
         AlertDialog(onDismissRequest={selected=null}, title={Text(name)},text={Text(prefs.tr("会退出该站点基于 Cookie 的登录，Cloudflare 验证也需要重新通过"))},
             confirmButton={TextButton(onClick={selected=null;operate {
                 sourceCall(context,prefs.proxy){s,r->s.clearSiteCookies(key,AndroidRecoveryBrowser,r)}
+                AndroidSources.clearSource(key)
                 prefs.tr("已清除 {value0} 的 Cookie",mapOf("value0" to name))
             }}){Text(prefs.tr("清除"))}},dismissButton={TextButton(onClick={selected=null}){Text(prefs.tr("取消"))}})
     }

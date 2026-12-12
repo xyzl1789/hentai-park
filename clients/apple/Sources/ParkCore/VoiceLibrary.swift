@@ -7,6 +7,7 @@ public struct VoiceNode: Decodable, Identifiable, Sendable {
   let children: [VoiceNode]?
   let childrenComplete: Bool?
   let subtitleIds: [String]?
+  public let subtitleLanguage,voiceLanguageStatus:String?
   public var playable: Bool { type == "audio" || type == "video" }
 
   init(id: String, name: String, type: String, subtitleIds: [String] = []) {
@@ -14,6 +15,7 @@ public struct VoiceNode: Decodable, Identifiable, Sendable {
     self.name = name
     self.type = type
     self.subtitleIds = subtitleIds
+    subtitleLanguage=nil;voiceLanguageStatus=nil
     children = nil
     childrenComplete = nil
   }
@@ -23,19 +25,35 @@ public struct VoiceFolder: Sendable {
   public let entries: [VoiceNode]
   public let nextPage: Int?
 
-  public func subtitles(for track: VoiceNode) -> [VoiceNode] {
-    func stem(_ name: String, extensions: Set<String>) -> String? {
-      guard !name.contains("/"), !name.contains("\\"), let dot = name.lastIndex(of: "."),
-        dot > name.startIndex, extensions.contains(name[name.index(after: dot)...].lowercased())
-      else { return nil }
-      return name[..<dot].lowercased()
+  public func filtered(media:String,language:String,fallback:String?) -> [VoiceNode] {
+    let captions=entries.filter { $0.type=="subtitle" && $0.subtitleLanguage=="zh" }
+    let ids=Set(captions.map(\.id))
+    let stems=Set(captions.compactMap{Self.stem($0.name,extensions:["vtt","srt","lrc"])})
+    let mixed=entries.contains{$0.type=="audio"} && entries.contains{$0.type=="video"}
+    return entries.filter { row in
+      if row.type=="directory" {return true}
+      guard media=="all" || media==row.type || (media=="mixed" && mixed && row.playable) else{return false}
+      if language=="all" {return true}
+      guard row.playable else{return false}
+      let stem=Self.stem(row.name,extensions:["mp3","flac","wav","m4a","aac","ogg","opus","mp4","m4v","mkv","webm","m3u8"])
+      let zh=row.subtitleIds?.contains(where:ids.contains)==true || stem.map(stems.contains)==true
+      let status=row.voiceLanguageStatus.flatMap{$0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || $0=="unknown" ? nil : $0} ?? fallback
+      return language == (zh ? "chineseSubtitled" : status)
     }
-    let media = stem(track.name, extensions: ["mp3","flac","wav","m4a","aac","ogg","opus","mp4","m4v","mkv","webm","m3u8"])
+  }
+  private static func stem(_ name:String,extensions:Set<String>) -> String? {
+    guard !name.contains("/"), !name.contains("\\"), let dot=name.lastIndex(of:"."),dot>name.startIndex,
+          extensions.contains(name[name.index(after:dot)...].lowercased()) else{return nil}
+    return name[..<dot].lowercased()
+  }
+
+  public func subtitles(for track: VoiceNode) -> [VoiceNode] {
+    let media = Self.stem(track.name, extensions: ["mp3","flac","wav","m4a","aac","ogg","opus","mp4","m4v","mkv","webm","m3u8"])
     let captions = entries.filter { $0.type == "subtitle" }
     var seen = Set<String>()
     let byId = Dictionary(uniqueKeysWithValues: captions.map { ($0.id, $0) })
     let explicit = (track.subtitleIds ?? []).compactMap { byId[$0] }
-    return (explicit + captions.filter { media != nil && stem($0.name, extensions: ["vtt","srt","lrc"]) == media })
+    return (explicit + captions.filter { media != nil && Self.stem($0.name, extensions: ["vtt","srt","lrc"]) == media })
       .filter { seen.insert($0.id).inserted }
   }
 }
@@ -59,6 +77,24 @@ private extension SiteWork {
 }
 
 extension ProgressSession {
+  public func voiceBackgroundEnabled() async throws -> Bool {
+    struct Config:Decodable,Sendable{let voiceBackgroundPlayback:Bool?}
+    return try await preferences(Config.self).voiceBackgroundPlayback ?? false
+  }
+  public func setVoiceBackgroundEnabled(_ value:Bool) async throws {
+    try await run{store,_ in try store.savePreference(name:"voiceBackgroundPlayback",json:String(value))}
+  }
+  /// Stored catalog metadata only; opening the panel never re-fetches the work or changes history.
+  public func storedVoiceInfo(_ key:ChapterKey) async throws -> SiteWork? {
+    try await run {store,_ in
+      guard let raw=try store.storedWork(source:key.source,work:key.workId),
+            let object=try JSONSerialization.jsonObject(with:Data(raw.utf8)) as? [String:Any],
+            object["id"] as? String == key.workId else{return nil}
+      let keys:Set<String>=["id","title","authors","tags","uploaded","description"]
+      let data=try JSONSerialization.data(withJSONObject:object.filter{keys.contains($0.key)})
+      return try JSONDecoder().decode(SiteWork.self,from:data)
+    }
+  }
   public func storedVoiceFolder(_ key: ChapterKey, title: String) async throws -> VoiceFolder {
     let raw = try await run { store, _ in try store.storedWork(source: key.source, work: key.workId) }
     if let raw {
@@ -122,6 +158,16 @@ extension ProgressSession {
       _ = try await run { store, _ in try store.saveWorkSummary(source: site, summary: json, favorite: nil) }
     }
     return ChapterKey(source: site, workId: work.id, chapterId: track)
+  }
+
+  /// Resolves the selected node through the installed site's media policy, not a UI-supplied URL.
+  public func voiceAttachment(_ library: SourceLibrary, key: ChapterKey, node: String) async throws -> Data {
+    guard !key.source.isEmpty, !key.workId.isEmpty, !node.isEmpty else { throw SiteReadError.malformed }
+    let root = directory
+    return try await run { _, request in
+      try library.service(directory: root, request: request).voiceAttachment(
+        source: key.source, work: key.workId, node: node, request: request)
+    }
   }
 
   public func voiceCues(_ library: SourceLibrary?, key: ChapterKey, node: String) async throws -> [VoiceCue] {

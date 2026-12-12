@@ -121,6 +121,12 @@ import UniformTypeIdentifiers
     refresh()
   }
 
+  func changeWiFiRule() {
+    // A worker that was admitted on cellular must stop before re-evaluating its new admission rule.
+    worker?.cancel()
+    refresh()
+  }
+
   func enqueueGame(_ resolved: ResolvedGameResource, key: [String], title: String, fallback: ProgressSession) async throws {
     let grant = resolved.links
     gameGrants[key] = grant
@@ -319,7 +325,7 @@ import UniformTypeIdentifiers
         queueButton(resume: true, selected: false)
         Button(tr("下载并发设置")) { showLimits = true }
           .sheet(isPresented: $showLimits) {
-            DownloadLimitSettings(session: session, tr: tr, changed: queue.refresh)
+            DownloadLimitSettings(session: session, tr: tr, changed: queue.refresh, wifiChanged: queue.changeWiFiRule)
           }
         Button(tr("导出文件"), action: showExports)
         Button(tr("导入本地漫画")) { showImport = true }
@@ -709,8 +715,10 @@ import UniformTypeIdentifiers
   let session: ProgressSession
   let tr: (String) -> String
   let changed: () -> Void
+  let wifiChanged: () -> Void
   @Environment(\.dismiss) private var dismiss
   @State private var values: [DownloadLimit: Int] = [:]
+  @State private var wifiOnly: Bool?
   @State private var saving = false
   @State private var failed = false
   @State private var reload = 0
@@ -727,6 +735,17 @@ import UniformTypeIdentifiers
     VStack(alignment: .leading, spacing: 12) {
       Text(tr("下载并发设置")).font(.headline)
       if values.isEmpty && !failed { ProgressView() }
+      if let current=wifiOnly {
+        Toggle(tr("仅在 Wi-Fi 下下载"),isOn:Binding(get:{current},set:{value in
+          guard !saving, value != current else { return }
+          saving=true
+          Task {
+            defer { saving=false }
+            do { try await session.setDownloadsOnlyOnWiFi(value);wifiChanged();wifiOnly=value;failed=false }
+            catch { failed=true }
+          }
+        })).disabled(saving)
+      }
       ForEach(DownloadLimit.allCases, id: \.self) { limit in
         if let current = values[limit] {
           Picker(label(limit), selection: Binding(get: { current }, set: { value in
@@ -755,7 +774,7 @@ import UniformTypeIdentifiers
     .padding()
     .interactiveDismissDisabled(saving)
     .task(id: reload) {
-      do { values = try await session.downloadLimits(); failed = false }
+      do { values = try await session.downloadLimits(); wifiOnly=try await session.downloadsOnlyOnWiFi(); failed = false }
       catch { failed = true }
     }
   }

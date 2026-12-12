@@ -19,6 +19,7 @@ public sealed class AppHost
 
     public ParkDatabase Database { get; private set; } = null!;
     public LibraryStore Library { get; private set; } = null!;
+    public Park.Native.LiveCaptureManager LiveCaptures {get;}=new();
     public BackupService Backups { get; private set; } = null!;
     public DownloadCoordinator Downloads { get; private set; } = null!;
     public SourceCookieStore Cookies { get; private set; } = null!;
@@ -73,18 +74,20 @@ public sealed class AppHost
         Subscriptions.Start();
         Backups = new BackupService(Library,Sources.BackupRegistry,
             async () => {
+                await LiveCaptures.SuspendAsync();
                 await Subscriptions.StopAsync();
                 await JsEngine.SuspendAsync();
                 await Sources.WaitForWritesAsync();
             }, () => {
                 JsEngine.Resume();
+                LiveCaptures.Resume();
                 Subscriptions.Start();
             },async () => {
                 await Cookies.LoadAllAsync();
                 await Sources.ReloadStateAsync();
                 L.SetLocale(AppSettings.Instance.Language);
                 RebuildBlockEngine();
-            });
+            },Sources.WaitForWritesAsync);
 
         Downloads.ExecuteAdapter = ExecuteComicDownloadAsync;
         Downloads.ResolveGame = async (key, token) =>
@@ -97,6 +100,7 @@ public sealed class AppHost
         Shutdown = new DesktopShutdown(
             prepare: async () =>
             {
+                await LiveCaptures.SuspendAsync();
                 await Downloads.SuspendAllAsync();
                 await Backups.SuspendAsync();
                 await Subscriptions.StopAsync();
@@ -119,6 +123,7 @@ public sealed class AppHost
             {
                 JsEngine.Resume();
                 Subscriptions.Start();
+                LiveCaptures.Resume();
                 Backups.Resume();
                 Downloads.ResumeAll();
                 return Task.CompletedTask;
@@ -164,7 +169,8 @@ public sealed class AppHost
             await sem.WaitAsync(linkedCts.Token);
             try
             {
-                var bytes = await Images.FetchComicPageAsync(src, page, linkedCts.Token);
+                var bytes = await Images.FetchComicPageAsync(src, page, linkedCts.Token,
+                    (retry, token) => Sources.ResolveComicPageAsync(task.Work.Source, task.Work.Id, task.ChapterId, page, retry, token));
                 await AppPaths.WriteFileAtomicAsync(PagePath(page), bytes, linkedCts.Token);
                 task.MarkUnitCompleted();
                 Downloads.NotifyProgress();

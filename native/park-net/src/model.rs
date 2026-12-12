@@ -1,4 +1,4 @@
-use crate::{connect::connect_model, transport::ConnectionTask, Error, Transport};
+use crate::{connect::{connect_model, http1_tls_config}, transport::ConnectionTask, Error, Transport};
 use bytes::Bytes;
 use http::header;
 use http_body_util::{BodyExt, Full};
@@ -103,7 +103,7 @@ impl Transport {
         anthropic: bool,
         seconds: u64,
     ) -> Result<(ConnectionTask, http::Response<hyper::body::Incoming>), Error> {
-        let io = connect_model(url, self.proxy.as_ref(), self.tls.clone()).await?;
+        let (io, _) = connect_model(url, self.proxy.as_ref(), http1_tls_config(&self.tls)).await?;
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
             .await
             .map_err(|_| Error::Network)?;

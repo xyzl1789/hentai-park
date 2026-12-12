@@ -59,6 +59,10 @@ internal fun GameDownloadEntry(row: JSONObject, store: ProgressStore, prefs: Rea
     val status = row.getString("status")
     var error by remember(key) { mutableStateOf<String?>(null) }
     var busy by remember(key) { mutableStateOf(false) }
+    val saver=rememberDocumentSaver { saved ->
+        if(saved!=null) android.widget.Toast.makeText(context,
+            prefs.tr(if(saved) "已保存" else "保存失败，请重试"),android.widget.Toast.LENGTH_SHORT).show()
+    }
     fun perform(action: suspend () -> Unit) {
         if (busy) return
         busy = true
@@ -107,10 +111,14 @@ internal fun GameDownloadEntry(row: JSONObject, store: ProgressStore, prefs: Rea
             if (status == "done") {
                 OutlinedButton(enabled = !busy, onClick = { perform {
                     val uri = withContext(Dispatchers.IO) { ExportFileProvider.grantGame(context,store,key) }
+                    saver(uri,row.getString("filename"),"application/octet-stream")
+                } }) { Text(prefs.tr("导出游戏文件")) }
+                OutlinedButton(enabled = !busy, onClick = { perform {
+                    val uri = withContext(Dispatchers.IO) { ExportFileProvider.grantGame(context,store,key) }
                     val send = Intent(Intent.ACTION_SEND).setType(context.contentResolver.getType(uri)).putExtra(Intent.EXTRA_STREAM,uri)
                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     context.startActivity(Intent.createChooser(send,null))
-                } }) { Text(prefs.tr("导出游戏文件")) }
+                } }) { Text(prefs.tr("分享")) }
                 OutlinedButton(enabled = !busy, onClick = { perform {
                     context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(null,row.getString("file")))
                     android.widget.Toast.makeText(context,prefs.tr("已复制"),android.widget.Toast.LENGTH_SHORT).show()

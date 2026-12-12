@@ -47,7 +47,13 @@ internal fun KeywordTranslationButton(original: String, prefs: ReaderPreferences
     var failed by remember(open) { mutableStateOf(false) }
     var job by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     DisposableEffect(original, open) { onDispose { job?.cancel() } }
-    TextButton(onClick = { open = true }) { Text(prefs.tr("多语言搜索")) }
+    ParkCapsuleChip(
+        label = prefs.tr("多语言搜索"),
+        selected = false,
+        onClick = { open = true },
+        leadingIcon = R.drawable.translate_action,
+        isTab = false,
+    )
     if (open) AlertDialog(onDismissRequest = { open = false }, title = { Text(prefs.tr("多语言搜索")) },
         text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(prefs.tr("将关键词翻译为所选语言，同时搜索原词和译词并合并结果。"))
